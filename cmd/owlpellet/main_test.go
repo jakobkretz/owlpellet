@@ -20,7 +20,7 @@ func TestTheProgramHasTheSettingsOfTheTests(t *testing.T) {
 		}
 		return found
 	}
-	program, tests := settings("main.go", `(?m)^//go:debug (\S+)$`), settings("go.mod", `(?m)^\t(\w+=\w+)$`)
+	program, tests := settings("main.go", `(?m)^//go:debug (\S+)$`), settings("../../go.mod", `(?m)^\t(\w+=\w+)$`)
 	if len(program) == 0 || !slices.Equal(program, tests) {
 		t.Errorf("main.go has %q, go.mod has %q", program, tests)
 	}

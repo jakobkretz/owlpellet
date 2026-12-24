@@ -14,27 +14,27 @@
 package main
 
 import (
-	"errors"
+	"context"
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"syscall"
-	"time"
+
+	"github.com/jakobkretz/owlpellet/internal/proxy"
 )
 
 // The go:debug lines above: targets have odd certificates, which Go no longer accepts by
-// default (old versions and ciphers of TLS are allowed in certs.go and tls.go), and
+// default (old versions and ciphers of TLS are allowed in internal/proxy), and
 // without tlsdemote256ecc=0 Go starts TLS with P-384, which costs half of the time of a
 // new connection. "go install" ignores the same lines in go.mod, which are for the tests.
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "send" {
-		if err := sendCommand(os.Args[2:]); err != nil {
+		if err := send(os.Args[2:]); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -67,29 +67,12 @@ func main() {
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(512 << 20)
 	}
-	ca, err := openAuthority(*folder)
-	if err != nil {
-		log.Fatalf("Could not open the certificate authority: %v", err)
-	}
-	out, err := openRecorder(*history)
-	if err != nil {
-		log.Fatalf("Could not open the history: %v", err)
-	}
-	l, err := net.Listen("tcp", *listen)
-	if err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	options := proxy.Options{Listen: *listen, History: *history, Authority: *folder, Upstream: *upstream}
+	if err := proxy.Run(ctx, options); err != nil {
 		log.Fatal(err)
 	}
-	at := l.Addr().(*net.TCPAddr)
-	if !at.IP.IsLoopback() {
-		log.Printf("Warning: %s can be reached from other computers. Whoever reaches it can send requests from this one", at)
-	}
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
-	go func() { <-stop; l.Close() }()
-	p := newProxy(ca, out, at.Port)
-	p.upstream = *upstream
-	accept(l, p)
-	out.close(10 * time.Second)
 }
 
 // built is the version that Go wrote into the program.
@@ -112,19 +95,4 @@ func privateFolder() string {
 		log.Fatal(err)
 	}
 	return folder
-}
-
-func accept(l net.Listener, p *proxy) {
-	for {
-		c, err := l.Accept()
-		if errors.Is(err, net.ErrClosed) {
-			return
-		}
-		if err != nil { // too many open files, for example
-			log.Print(err)
-			time.Sleep(50 * time.Millisecond)
-			continue
-		}
-		go p.serve(c.(*net.TCPConn))
-	}
 }

@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"bufio"
@@ -15,7 +15,7 @@ import (
 )
 
 // sentTo sends a request and returns the outcome together with what the history holds.
-func sentTo(t *testing.T, address string, isTLS bool, request string, limit time.Duration, change func(*proxy)) (outcome, []entry) {
+func sentTo(t *testing.T, address string, isTLS bool, request string, limit time.Duration, change func(*proxy)) (Outcome, []entry) {
 	t.Helper()
 	r := &rig{t: t, out: newCollector()}
 	db, err := openHistory(filepath.Join(t.TempDir(), "history.db"))

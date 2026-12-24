@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"bytes"
@@ -141,7 +141,7 @@ func TestARequestIsRecordedWhenTheTargetLeavesAtOnce(t *testing.T) {
 
 func TestNothingIsSentWithoutAHistory(t *testing.T) {
 	program := filepath.Join(t.TempDir(), "proxy")
-	if said, err := exec.Command("go", "build", "-o", program, ".").CombinedOutput(); err != nil {
+	if said, err := exec.Command("go", "build", "-o", program, "../../cmd/owlpellet").CombinedOutput(); err != nil {
 		t.Fatalf("%s", said)
 	}
 	called := make(chan struct{}, 100)

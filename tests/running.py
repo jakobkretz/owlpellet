@@ -33,7 +33,7 @@ def build_proxy(folder: Path) -> Path:
         pytest.skip("needs Go")
     program = folder / "owlpellet"
     subprocess.run(  # noqa: S603
-        [go, "build", "-o", str(program), "."],
+        [go, "build", "-o", str(program), "./cmd/owlpellet"],
         cwd=ROOT,
         env={**os.environ, "CGO_ENABLED": "0"},
         check=True,

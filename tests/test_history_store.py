@@ -274,7 +274,7 @@ def test_several_processes_write_while_one_reads(tmp_path: Path) -> None:
 
 
 def test_the_proxy_makes_the_same_tables() -> None:
-    recorder = Path(__file__).parent.parent / "recorder.go"
+    recorder = Path(__file__).parent.parent / "internal/proxy/recorder.go"
     assert _SCHEMA in recorder.read_text()
 
 

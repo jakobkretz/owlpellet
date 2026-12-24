@@ -19,7 +19,7 @@ owlpellet was written for [amberowl](https://github.com/jakobkretz/amberowl), an
 It has two parts: the proxy, one Go program, and a Python package for searching and repeating, which needs only the standard library. It runs on Linux and macOS.
 
 ```bash
-go install github.com/jakobkretz/owlpellet@latest
+go install github.com/jakobkretz/owlpellet/cmd/owlpellet@latest
 ```
 
 ```bash
@@ -64,6 +64,14 @@ The [guide](docs/guide.md) has the whole search language, all functions, the lim
 To read TLS, the proxy signs certificates with its own authority, `ca.crt` and `ca.key` in `~/.owlpellet`, or in the `-ca` folder. They are made at the first start. Whoever has `ca.key` can read the traffic of every client that trusts `ca.crt`. Trust it only in the browser profile or program you test with, not in the whole system, and never share the key.
 
 ## Development
+
+| Folder | Holds |
+| ------ | ----- |
+| `cmd/owlpellet` | The start of the program and its options |
+| `internal/proxy` | The proxy, the recording and `send` |
+| `python/owlpellet` | The Python package |
+| `tests` | The Python tests, some with a real proxy. The Go tests are beside the Go code |
+| `benchmarks` | The comparison with mitmproxy |
 
 ```bash
 go test -race ./...
