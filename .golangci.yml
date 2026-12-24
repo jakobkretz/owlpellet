@@ -1,0 +1,15 @@
+version: "2"
+linters:
+  default: standard
+  enable: [bodyclose, errorlint, gosec, misspell, nolintlint, unconvert, unparam]
+  settings:
+    gosec:
+      excludes:
+        - G104  # errors of Close, where nothing can be done about them
+        - G304  # the files are the user's choice
+        - G402  # targets of a test have bad certificates and old versions of TLS
+  exclusions:
+    presets: [std-error-handling]
+    rules:
+      - path: _test\.go
+        linters: [bodyclose, errcheck, gosec, unparam]

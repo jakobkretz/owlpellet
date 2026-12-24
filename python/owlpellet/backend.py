@@ -1,13 +1,9 @@
-"""The types of the recorded traffic, and an interface to it for asynchronous programs.
-
-A program that reaches the history in another way, for example in a container, can
-implement ``ProxyBackend``. Only the standard library is used.
-"""
+"""The types of the recorded traffic."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Literal
 
 
 if TYPE_CHECKING:
@@ -144,68 +140,3 @@ class HistoryScope:
     name: str
     allowlist: list[str]
     denylist: list[str]
-
-
-class ProxyBackend(Protocol):
-    """The recorded traffic of one history, and replays into the target.
-
-    ``filter_`` is written in the language of ``history_filter``. A call the proxy
-    refuses raises ``ProxyError``;
-    timeouts and cancellations come through as they are. Callers may do so at the
-    same time, so an implementation has to cope with concurrent calls.
-    """
-
-    async def list_requests(
-        self,
-        *,
-        filter_: str | None = None,
-        first: int = 50,
-        after: str | None = None,
-        sort_by: SortBy = "timestamp",
-        sort_order: SortOrder = "desc",
-        scope_id: str | None = None,
-    ) -> HistoryPage: ...
-
-    async def list_raw_requests(self, filter_: str, *, first: int) -> list[RawRequest]:
-        """The newest matching requests without their responses, each up to 64 KiB."""
-        ...
-
-    async def get_exchange(self, request_id: str) -> Exchange | None: ...
-
-    async def existing_ids(self, request_ids: list[str]) -> set[str]: ...
-
-    async def replay(self, raw: bytes, target: Target) -> ReplayOutcome:
-        """Send exactly ``raw`` to ``target`` and record it. It checks no scope."""
-        ...
-
-    async def sitemap(
-        self,
-        *,
-        scope_id: str | None = None,
-        parent_id: str | None = None,
-        depth: SitemapDepth = "DIRECT",
-        page: int = 1,
-    ) -> dict[str, Any]:
-        """One page of the hosts, or of what lies below ``parent_id``."""
-        ...
-
-    async def sitemap_entry(self, entry_id: str) -> dict[str, Any]: ...
-
-    async def list_scopes(self) -> list[HistoryScope]: ...
-
-    async def get_scope(self, scope_id: str) -> HistoryScope | None: ...
-
-    async def create_scope(
-        self, name: str, *, allowlist: list[str] | None = None, denylist: list[str] | None = None
-    ) -> HistoryScope: ...
-
-    async def update_scope(
-        self,
-        scope_id: str,
-        name: str,
-        *,
-        allowlist: list[str] | None = None,
-        denylist: list[str] | None = None,
-    ) -> HistoryScope: ...
-
-    async def delete_scope(self, scope_id: str) -> None: ...

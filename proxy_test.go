@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -276,7 +277,7 @@ func TestHTTP2WithAndWithoutTLS(t *testing.T) {
 				t.Proxy = nil
 				t.Protocols = new(http.Protocols)
 				t.Protocols.SetUnencryptedHTTP2(true)
-				t.Dial = func(_, address string) (net.Conn, error) { return r.tunnel(address), nil }
+				t.DialContext = func(_ context.Context, _, address string) (net.Conn, error) { return r.tunnel(address), nil }
 			})
 		}
 		var all sync.WaitGroup

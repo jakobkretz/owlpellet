@@ -340,7 +340,7 @@ func (t *plainTarget) close(reason string) { t.end(false, reason) }
 
 // leave ends the connection to a target after its last answer, so that nothing else is
 // written to the client at the same time.
-func (p *proxy) leave(to *plainTarget) *plainTarget {
+func (p *proxy) leave(to *plainTarget) *plainTarget { //nolint:unparam // the caller has none left
 	if to != nil {
 		to.settle()
 		to.close(noteClientLeft)

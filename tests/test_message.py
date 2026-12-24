@@ -239,7 +239,7 @@ def test_a_misspelled_change_is_an_error_not_an_unchanged_request() -> None:
         modified(_INFO, b"", {})
 
 
-def test_a_vault_fills_only_what_it_changes() -> None:
+def test_filling_in_values_changes_nothing_else() -> None:
     draft = modified(
         _INFO, _RAW, {"headers": {"A": "{{x}}"}, "body": "{{b}}", "url": "https://{{h}}/{{p}}"}
     )

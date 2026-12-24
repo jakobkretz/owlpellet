@@ -3,6 +3,7 @@
 - [Running the proxy](#running-the-proxy)
 - [What is recorded](#what-is-recorded)
 - [Limits](#limits)
+- [What it cannot test](#what-it-cannot-test)
 - [Searching](#searching)
 - [The search index](#the-search-index)
 - [Python functions](#python-functions)
@@ -11,12 +12,14 @@
 ## Running the proxy
 
 ```
-owlpellet -history FILE [-listen 127.0.0.1:48080] [-ca FOLDER] [-upstream HOST:PORT]
-owlpellet send -history FILE -target HOST:PORT [-tls] < REQUEST
+owlpellet [-history FILE] [-ca FOLDER] [-listen 127.0.0.1:48080] [-upstream HOST:PORT]
+owlpellet send -target HOST:PORT [-tls] [-history FILE] < REQUEST
+owlpellet -version
 ```
 
-- `-history` is the SQLite file. It is made when it is missing, and its folder has to be there.
-- `-ca` is the folder with `ca.crt` and `ca.key`. Both are made when they are missing. Without `-ca` it is the current folder.
+- `-history` is the SQLite file, `~/.owlpellet/history.db` by default. It is made when it is missing. The folder of another file has to be there.
+- `-ca` is the folder with `ca.crt` and `ca.key`, `~/.owlpellet` by default. Both are made when they are missing.
+- `-listen` with an address that other computers reach makes an open proxy: whoever reaches it can send requests from this computer. The proxy has no login. It logs a warning.
 - `-upstream` is an HTTP proxy that all connections go out through.
 - `send` sends exactly the bytes of its input, valid HTTP or not, records the exchange and prints the outcome as JSON. `owlpellet send -h` lists its other options.
 
@@ -45,6 +48,25 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - A repeated request (`repeat_request` or `owlpellet send`) that gets no answer within 30 seconds ends with an error that says so. The proxy itself has no such limit.
 - For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` header. Nothing else changes.
 - owlpellet has no list of allowed targets. It sends to whatever it is asked to.
+
+## What it cannot test
+
+owlpellet sees what clients send to it over TCP. Some tests need another tool, or a direct connection.
+
+| Test | What owlpellet does | Use instead |
+| ---- | ------------------- | ----------- |
+| Race conditions | Records the requests, but cannot promise that they arrive in one packet | A tool that sends them directly |
+| Smuggling that needs a pause, or an answer between two parts | Passes on what a client sends. `send` sends everything at once, on a new connection | A script that opens the connection itself, through the proxy |
+| HTTP/2 attacks with odd pseudo headers, many streams or resets | Passes a client's frames on unchanged. `send` makes ordinary HTTP/2 requests only | An HTTP/2 client made for it, through the proxy |
+| Sending or repeating WebSocket messages | Records them | A WebSocket client, through the proxy |
+| gRPC | Passes and records it. The messages stay binary | `grpcurl`, or a decoder for the `.proto` files |
+| TLS versions, ciphers and certificate of a target | Speaks TLS with the target itself, so a scanner would measure the proxy | A TLS scanner without the proxy |
+| Targets that ask for a client certificate | Has none to show | A direct connection |
+| Logins bound to a connection, such as NTLM | Work through the proxy, but cannot be repeated later | The client itself, through the proxy |
+| HTTP/3 only, other UDP | Nothing | A direct connection |
+| Apps that pin certificates, programs that ignore proxy settings | Sees no traffic it can read | Remove the pinning, or send the traffic to the proxy with a tool for it |
+| Bot protection | Its TLS greeting is not that of a browser, so a target can notice it | A browser without the proxy |
+| Callbacks to a server of yours | Nothing: they do not pass the proxy | A listener for them, such as interactsh |
 
 ## Searching
 

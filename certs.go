@@ -26,8 +26,9 @@ type authority struct {
 	key     crypto.Signer
 	leafKey *ecdsa.PrivateKey
 
-	mu    sync.Mutex
-	known map[string]*tls.Config
+	mu     sync.Mutex
+	known  map[string]*tls.Config
+	ticket [32]byte // one for all names, so that a client can resume
 }
 
 // openAuthority reads ca.crt and ca.key from folder, or makes them.
@@ -46,7 +47,9 @@ func openAuthority(folder string) (*authority, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &authority{cert: pair.Leaf, key: pair.PrivateKey.(crypto.Signer), leafKey: leafKey, known: map[string]*tls.Config{}}, nil
+	a := &authority{cert: pair.Leaf, key: pair.PrivateKey.(crypto.Signer), leafKey: leafKey, known: map[string]*tls.Config{}}
+	_, _ = rand.Read(a.ticket[:])
+	return a, nil
 }
 
 func makeAuthority(certFile, keyFile string) error {
@@ -113,6 +116,7 @@ func (a *authority) config(name, protocol string) (*tls.Config, error) {
 		Certificates: []tls.Certificate{{Certificate: [][]byte{cert, a.cert.Raw}, PrivateKey: a.leafKey}},
 		MinVersion:   tls.VersionTLS10, CipherSuites: allCiphers(), CurvePreferences: curves,
 	}
+	made.SetSessionTicketKeys([][32]byte{a.ticket})
 	if protocol != "" {
 		made.NextProtos = []string{protocol}
 	}

@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any
 
-from owlpellet.backend import ReplayOutcome, Target
 from owlpellet.history_store import Answer, HistoryStore, Recording
 
 
@@ -13,15 +12,11 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-class StoreBackend:
-    """Reads and writes the file itself. Replays go nowhere: they get ``answer``."""
+class Traffic:
+    """Writes exchanges to a history file."""
 
     def __init__(self, folder: Path) -> None:
         self.path = folder / "history.db"
-        self.sent: list[tuple[bytes, Target]] = []
-        self.answer: bytes | None = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
-        self.error: str | None = None
-        self.note: str | None = None
 
     def add(
         self,
@@ -57,27 +52,3 @@ class StoreBackend:
         )
         with HistoryStore(self.path) as store:
             return store.record(entry)
-
-    async def replay(self, raw: bytes, target: Target) -> ReplayOutcome:
-        self.sent.append((raw, target))
-        number = self.add(
-            raw,
-            self.answer,
-            host=target.host,
-            port=target.port,
-            is_tls=target.is_tls,
-            source="replay",
-            error=self.error,
-        )
-        return ReplayOutcome(self.answer is not None, number, self.error, 3, self.answer, self.note)
-
-    def __getattr__(self, name: str) -> Any:
-        """Every other call of ``ProxyBackend`` is one of the history."""
-        if not hasattr(HistoryStore, name):
-            raise AttributeError(name)
-
-        async def call(*args: Any, **kwargs: Any) -> Any:
-            with HistoryStore(self.path) as store:
-                return getattr(store, name)(*args, **kwargs)
-
-        return call

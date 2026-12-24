@@ -1,13 +1,11 @@
 module github.com/jakobkretz/owlpellet
 
-go 1.26.0
+go 1.27.5
 
-toolchain go1.27.5
-
-// Test targets have odd certificates, which Go no longer accepts by default. Old versions
-// and ciphers of TLS are allowed in certs.go and proxy.go.
+// For the tests. What "go install" builds goes by the same lines in main.go.
 godebug (
 	rsa1024min=0
+	tlsdemote256ecc=0
 	tlssha1=1
 	x509negativeserial=1
 )

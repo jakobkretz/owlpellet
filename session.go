@@ -21,6 +21,12 @@ func (k *kept) add(p []byte) {
 	if len(p) > room {
 		p, k.cut = p[:room], true
 	}
+	if need := len(k.data) + len(p); need > cap(k.data) && need > 64<<10 {
+		// Doubling, where append grows by a quarter and copies a long body over and over.
+		grown := make([]byte, len(k.data), max(need, min(2*cap(k.data), bodyLimit)))
+		copy(grown, k.data)
+		k.data = grown
+	}
 	k.data = append(k.data, p...)
 }
 
