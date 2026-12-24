@@ -185,13 +185,15 @@ The environment says where things are:
 
 ### `repeat_request`
 
-`modifications` can have `url`, `params` (query keys to add or change), `headers`, `body` and `cookies`. Each one replaces only what it names.
+`modifications` can have `method`, `url`, `params` (query keys to add, change or remove), `headers`, `body` and `cookies`. Each one replaces only what it names.
 
 - Everything that is not named is sent unchanged, including odd headers, line endings and encodings.
+- `None` as a value in `params`, `headers` or `cookies` removes that entry. This sends a request without its login: `{"headers": {"Authorization": None}, "cookies": {"session": None}}`.
+- Another `method` leaves the body and its headers as they are. To turn a POST into a GET without a body, use `{"method": "GET", "body": ""}`.
 - A list as a value in `params` gives the parameter once for each entry. `body` is text or `bytes`.
 - Changed `cookies` go into one `Cookie` header, also when the recorded request had several.
-- A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding`, for example to test for request smuggling.
-- A new host in `url` also sets `Host`, unless `headers` gives one.
+- A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding` or removes `Content-Length`, for example to test for request smuggling. An empty body gets `Content-Length: 0` with POST, PUT and PATCH, because some servers answer 411 without it, and no length with other methods.
+- A new host in `url` also sets `Host`, unless `headers` gives or removes it.
 
 ### `list_sitemap`
 

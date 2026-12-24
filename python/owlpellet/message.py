@@ -25,8 +25,10 @@ if TYPE_CHECKING:
     from owlpellet.backend import RequestInfo
 
 
-MODIFICATIONS = ("url", "params", "headers", "body", "cookies")
+MODIFICATIONS = ("method", "url", "params", "headers", "body", "cookies")
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
+# Without a length, some servers answer these with 411 even when there is no body.
+_LENGTH_EXPECTED = frozenset({"POST", "PUT", "PATCH"})
 _HEAD_END = re.compile(r"\n(\r?\n)")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _RESPONSE_BODY_MAX_CHARS = 8192
@@ -100,7 +102,14 @@ class RequestText:
 
     def without_headers(self, names: Iterable[str]) -> RequestText:
         gone = {name.lower() for name in names}
-        kept = [line for line in self.lines if (_header(line) or ("", ""))[0].lower() not in gone]
+        kept: list[str] = []
+        dropped = False
+        for line in self.lines:
+            # A line that starts with a space belongs to the header before it.
+            follows = dropped and line.startswith((" ", "\t"))
+            dropped = follows or (_header(line) or ("", ""))[0].lower() in gone
+            if not dropped:
+                kept.append(line)
         return replace(self, lines=tuple(kept))
 
     def _line(self, name: str, value: str) -> str:
@@ -198,6 +207,7 @@ def modified(
 ) -> Draft:
     """The recorded request with ``modifications``; without any it is the same bytes.
 
+    ``None`` as the value of a parameter, header or cookie removes it.
     What matches ``placeholders`` in ``params`` is not encoded, so it can be filled in later.
     """
     unknown = [name for name in modifications if name not in MODIFICATIONS]
@@ -206,6 +216,8 @@ def modified(
             f"Unknown modification {unknown[0]!r}. There are: {', '.join(MODIFICATIONS)}"
         )
     request = parse_request(raw)
+    if "method" in modifications:
+        request = replace(request, method=_method(modifications["method"]))
     url = recorded_url = address(info, request.path)
     if "url" in modifications:
         url = str(modifications["url"])
@@ -216,18 +228,30 @@ def modified(
     if params := modifications.get("params"):
         url = _with_params(url, params, placeholders)
         request = replace(request, path=_with_params(request.path, params, placeholders))
-    headers = {str(k): str(v) for k, v in dict(modifications.get("headers") or {}).items()}
-    given = {name.lower() for name in headers}
+    wanted = dict(modifications.get("headers") or {})
+    headers = {str(k): str(v) for k, v in wanted.items() if v is not None}
+    removed = {str(k).lower() for k, v in wanted.items() if v is None}
+    removed -= {name.lower() for name in headers}
+    # No Content-Length is framing that was asked for. Without Transfer-Encoding, a new
+    # body gets its length as usual.
+    given = {name.lower() for name in headers} | (removed - {"transfer-encoding"})
     if _netloc(url) != _netloc(recorded_url) and "host" not in given:
         headers = {"Host": _netloc(url), **headers}
     if "cookies" in modifications:
         sent = filter(None, map(_header, request.lines))
-        old = "; ".join(value for name, value in sent if name.lower() == "cookie")
+        recorded = [value for name, value in sent if name.lower() == "cookie"]
+        old = "" if "cookie" in removed else "; ".join(recorded)
         old = next((v for k, v in headers.items() if k.lower() == "cookie"), old)
         headers = {k: v for k, v in headers.items() if k.lower() != "cookie"}
-        headers["Cookie"] = _with_cookies(old, modifications["cookies"])
+        if cookies := _with_cookies(old, modifications["cookies"] or {}):
+            headers["Cookie"] = cookies
+            removed.discard("cookie")
+        else:
+            removed.add("cookie")
     if "body" in modifications:
         request = _with_body(request, _body_text(modifications["body"]), keep=given)
+    if removed:
+        request = request.without_headers(removed)
     return Draft(url, request.with_headers(headers) if headers else request, frozenset(given))
 
 
@@ -239,6 +263,13 @@ def built(method: str, url: str, headers: dict[str, str], body: str) -> Draft:
     first = {} if "host" in named else {"Host": netloc}
     request = request.with_headers({**first, **headers})
     return Draft(url, _with_body(request, body, keep=()))
+
+
+def _method(method: object) -> str:
+    # With a space in it, the target would read a part of it as the path.
+    if not isinstance(method, str) or not method or re.search(r"[\s\x00]", method):
+        raise ProxyError(f"The new method has to be one word, not {method!r}")
+    return method
 
 
 def _body_text(body: object) -> str:
@@ -257,7 +288,8 @@ def _with_body(request: RequestText, body: str, *, keep: Iterable[str]) -> Reque
         lines = [line if line.endswith("\n") else line + request.line_end for line in request.lines]
         first_end = request.first_end or request.line_end
         request = replace(request, lines=tuple(lines), first_end=first_end, blank=request.line_end)
-    if body and not _FRAMING_HEADERS & set(keep):
+    measured = body or request.method.upper() in _LENGTH_EXPECTED
+    if measured and not _FRAMING_HEADERS & set(keep):
         request = request.with_headers({"Content-Length": str(len(_encoded(body)))})
     return request
 
@@ -290,13 +322,13 @@ def _path(url: str) -> str:
 def _with_params(url: str, changes: dict[str, Any], placeholders: re.Pattern[str] | None) -> str:
     """Set the changed parameters in place; every other one stays as it was written.
 
-    A list of values gives the parameter once for each.
+    A list of values gives the parameter once for each, and None removes it.
     """
     address, mark, query = url.partition("?")
     # A recorded address can hold a fragment. It stays, behind the parameters.
     before, sharp, fragment = (query if mark else address).partition("#")
     address, query = (address, before) if mark else (before, "")
-    left = dict(changes)
+    left: dict[str, Any] = {name: [] if value is None else value for name, value in changes.items()}
     parts: list[str] = []
     for part in query.split("&") if query else []:
         name = unquote_plus(part.partition("=")[0])
@@ -315,10 +347,13 @@ def _with_params(url: str, changes: dict[str, Any], placeholders: re.Pattern[str
 
 
 def _with_cookies(header: str, changes: dict[str, Any]) -> str:
-    left = {str(name): str(value) for name, value in changes.items()}
+    left = {str(name): str(value) for name, value in changes.items() if value is not None}
+    removed = {str(name) for name, value in changes.items() if value is None}
     parts: list[str] = []
     for part in filter(None, (part.strip() for part in header.split(";"))):
         name = part.partition("=")[0].strip()
+        if name in removed:
+            continue
         parts.append(f"{name}={left.pop(name)}" if name in left else part)
     return "; ".join([*parts, *(f"{name}={value}" for name, value in left.items())])
 

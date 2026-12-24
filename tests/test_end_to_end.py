@@ -41,7 +41,7 @@ class _Shop(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    do_POST = do_GET  # noqa: N815
+    do_POST = do_PUT = do_GET  # noqa: N815
 
     def log_message(self, *_: Any) -> None:
         pass
@@ -135,6 +135,20 @@ def test_browse_find_change_and_send_again(proxy: Running, shop: int) -> None:
     assert [row.request.id for row in replays.rows] == [replay.request_id]
     sent = owlpellet.view_request(replay.request_id or "")
     assert b"x-ODD:  kept \r\n" in (sent.request_raw or b"")
+
+
+def test_a_request_again_with_another_method_and_no_login(proxy: Running, shop: int) -> None:
+    _browse(proxy, shop, "/api/orders?id=1", "X-User: alice\r\nCookie: sid=1\r\n", body="a=1")
+    _recorded(1)
+    changes = {"method": "PUT", "headers": {"X-User": None}, "cookies": {"sid": None}}
+    replay = owlpellet.repeat_request(1, changes)
+    assert _body(replay)["body"] == "a=1"
+    assert _body(replay)["user"] != "alice"
+    (row,) = owlpellet.list_requests("source=replay method=PUT").rows
+    raw = owlpellet.view_request(row.request.id).request_raw or b""
+    assert raw.startswith(b"PUT /api/orders?id=1 ")
+    assert b"X-User" not in raw
+    assert b"Cookie" not in raw
 
 
 def test_sitemap_and_scopes(proxy: Running, shop: int) -> None:
