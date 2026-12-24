@@ -437,6 +437,7 @@ func asksForAddress(ready []byte) bool {
 
 // halfClosed waits for the rest of the answers after the client has stopped sending.
 func (p *proxy) halfClosed(to *plainTarget) {
+	to.s.clientStopped()
 	if idle, _ := to.s.state(); idle || to.conn.CloseWrite() != nil {
 		return
 	}
@@ -608,8 +609,9 @@ func (p *proxy) relay(s *session, clientSide, targetSide halfCloser) {
 	case !written:
 		// The target takes no more, but it may have answered before it stopped.
 		target.limit()
-		go discard(client)
+		go discard(clientSide) // not the patient one, which would wait longer than hangUp
 	case err == nil && target.CloseWrite() == nil:
+		s.clientStopped()
 		target.limit()
 	default:
 		s.end(false, noteClientLeft)

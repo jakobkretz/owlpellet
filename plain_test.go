@@ -236,12 +236,19 @@ func TestAClientThatStopsWithinABodyGetsItsAnswer(t *testing.T) {
 	})
 	r := start(t)
 	for _, rest := range []string{"Content-Length: 100\r\n\r\nabc", "Transfer-Encoding: chunked\r\n\r\nzz\r\nabc", "Transfer-Encoding: chunked\r\n\r\n5\r\nab"} {
-		c := r.dial()
-		fmt.Fprintf(c, "POST http://%s/ HTTP/1.1\r\n%s", address, rest)
-		_ = c.CloseWrite()
-		if got, err := io.ReadAll(c); !strings.HasSuffix(string(got), "\r\n\r\nbad") || err != nil {
-			t.Errorf("%q: %q %v", rest, got, err)
+		plain, tunnel := r.dial(), r.tunnel(address)
+		fmt.Fprintf(plain, "POST http://%s/ HTTP/1.1\r\n%s", address, rest)
+		fmt.Fprintf(tunnel, "POST / HTTP/1.1\r\n%s", rest)
+		for _, c := range []*net.TCPConn{plain, tunnel} {
+			_ = c.CloseWrite()
+			if got, err := io.ReadAll(c); !strings.HasSuffix(string(got), "\r\n\r\nbad") || err != nil {
+				t.Errorf("%q: %q %v", rest, got, err)
+			}
 		}
 	}
-	r.entries(3)
+	for _, e := range r.entries(6) {
+		if e.status != 400 || e.note != "the client stopped sending within the request" {
+			t.Errorf("%d %q", e.status, e.note)
+		}
+	}
 }
