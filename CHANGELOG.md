@@ -4,6 +4,7 @@ Notable changes to owlpellet. While the version starts with 0, any version may c
 
 ## Unreleased
 
+- `python -m owlpellet help` and the module `owlpellet.describe` say what the installed version can do, as text for the tools of an AI agent. `docs/agents.md` shows how to build owlpellet into one.
 - `repeat_request` can change the `method`, and `None` as a value removes a header, parameter or cookie. Before, `None` was sent as the text "None".
 - A POST, PUT or PATCH whose body was emptied is sent with `Content-Length: 0`. Some servers answered 411 without it.
 

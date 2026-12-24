@@ -7,6 +7,7 @@ An owl pellet holds what the owl ate, intact, and is taken apart to see it. owlp
 - **Exact.** Odd headers, broken requests and unusual framing reach the target as they were sent, apart from one small change to plain HTTP requests that the guide describes. The proxy takes apart only a copy.
 - **Complete.** HTTP/1.1, HTTP/2, gRPC and WebSocket, with and without TLS.
 - **Searchable.** A small search language over the whole history: `host=shop.test status>=400 -ext=js`.
+- **Explains itself to AI agents.** The package has the text for an agent's tools, made from the code, so a new version brings its new functions along. See [Building owlpellet into an AI agent](docs/agents.md).
 - **Repeatable.** Send a recorded request again with one parameter changed, another method or no login, and everything else untouched, or send any bytes you like.
 
 owlpellet was written for [amberowl](https://github.com/jakobkretz/amberowl), an AI pentesting tool. It is young: the first version is from December 2026, and names and tables may still change.

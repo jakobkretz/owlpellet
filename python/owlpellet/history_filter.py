@@ -19,7 +19,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from owlpellet.backend import ProxyError
 from owlpellet.history_index import all_of, containing, one_of
@@ -112,6 +112,17 @@ _OPERATORS = {
     "date": ("=", "!=", ">", ">=", "<", "<="),
     "choice": ("=", ":", "!="),
 }
+# What each operator means. The text goes into the tools of AI agents.
+OPERATORS = {
+    ":": "contains, case does not matter; for a number the same as =",
+    "=": "is; for path and query, upper and lower case matter",
+    "!=": "is not; also matches an entry without the field",
+    "~": "matches a Python regular expression, for example path~^/api/v[0-9]+/",
+    ">": "is greater, or later",
+    ">=": "is at least, or not before",
+    "<": "is less, or earlier",
+    "<=": "is at most, or not after",
+}
 _TYPES = {"name": "text", "raw": "text", "date": "time"}
 # The columns whose text HistoryIndex takes in.
 _INDEXED = {"host", "path", "query", "request_raw", "response_raw"}
@@ -146,7 +157,7 @@ def compile_filter(text: str) -> Condition:
     return _Parser(text).parse()
 
 
-def describe_fields() -> dict[str, dict[str, object]]:
+def describe_fields() -> dict[str, dict[str, Any]]:
     """Every field with its type, operators and meaning, for a tool's description."""
     return {
         name: {

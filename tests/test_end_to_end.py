@@ -413,4 +413,7 @@ def test_wrong_arguments_show_the_usage() -> None:
     done = subprocess.run(
         [sys.executable, "-m", "owlpellet"], capture_output=True, text=True, check=False
     )
-    assert (done.returncode, done.stderr) == (2, "usage: python -m owlpellet serve | index\n")
+    assert (done.returncode, done.stderr) == (
+        2,
+        "usage: python -m owlpellet serve | index | help\n",
+    )

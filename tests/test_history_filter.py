@@ -265,7 +265,7 @@ def test_the_description_of_the_fields_is_true() -> None:
         ]
         assert field["description"]
         for operator in (":", "=", "!=", "~", ">", ">=", "<", "<="):
-            if operator in field["operators"]:  # type: ignore[operator]
+            if operator in field["operators"]:
                 compile_filter(f"{name}{operator}{value}")
             else:
                 with pytest.raises(FilterError, match="works with"):

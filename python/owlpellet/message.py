@@ -25,7 +25,17 @@ if TYPE_CHECKING:
     from owlpellet.backend import RequestInfo
 
 
-MODIFICATIONS = ("method", "url", "params", "headers", "body", "cookies")
+# Every change that ``modified`` knows. The text goes into the tools of AI agents.
+MODIFICATIONS = {
+    "method": "another method, such as PUT. The body stays as it is",
+    "url": "another absolute URL. A new host also sets the Host header, unless headers names Host",
+    "params": "query parameters to set, by name. A list gives the parameter once for each "
+    "value, None removes it",
+    "headers": "headers to set, by name. None removes the header",
+    "body": "the whole new body. Content-Length is measured, unless headers names Content-Length "
+    'or sets Transfer-Encoding. "" sends no body',
+    "cookies": "cookies to set, by name. The others stay, None removes the cookie",
+}
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
 # Without a length, some servers answer these with 411 even when there is no body.
 _LENGTH_EXPECTED = frozenset({"POST", "PUT", "PATCH"})
@@ -383,7 +393,8 @@ def parse_response(raw: bytes | None) -> ResponseText | None:
 def response_summary(
     raw: bytes | None, *, mask: Callable[[str], str] | None = None
 ) -> dict[str, Any] | None:
-    """A response to show, with the beginning of its body.
+    """A response to show, from ``.response_raw``: a dictionary with its status, headers,
+    length and the beginning of its body.
 
     ``mask`` takes secrets out of the body.
     """

@@ -174,6 +174,8 @@ for row in list_requests("host=shop.test method=POST", first=20).rows:
 
 A call that is refused raises `ProxyError` with the reason.
 
+`python -m owlpellet help` prints all functions, modifications and search fields of the installed version. The module `owlpellet.describe` has the same texts for the tools of an AI agent; [Building owlpellet into an AI agent](agents.md) shows how to use them.
+
 The environment says where things are:
 
 | Variable | Meaning | Default |
