@@ -2,7 +2,7 @@ module github.com/jakobkretz/owlpellet
 
 go 1.27.5
 
-// For the tests. What "go install" builds goes by the same lines in main.go.
+// For the tests. What "go install" builds goes by the same lines in cmd/owlpellet/main.go.
 godebug (
 	rsa1024min=0
 	tlsdemote256ecc=0

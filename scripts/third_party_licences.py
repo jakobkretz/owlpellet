@@ -34,7 +34,9 @@ def _built_in() -> dict[str, tuple[Path, set[Path]]]:
     """Each module in the program: its folder, and those of its packages that are used."""
     found: dict[str, tuple[Path, set[Path]]] = {}
     for system, processor in _SYSTEMS:
-        listed = _go("list", "-deps", "-json=Dir,Module", ".", GOOS=system, GOARCH=processor)
+        listed = _go(
+            "list", "-deps", "-json=Dir,Module", "./cmd/owlpellet", GOOS=system, GOARCH=processor
+        )
         decoder, at = json.JSONDecoder(), 0
         while at < len(listed.rstrip()):
             package, end = decoder.raw_decode(listed, at)

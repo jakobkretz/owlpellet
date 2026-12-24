@@ -1,17 +1,13 @@
-package main
+package proxy
 
 import (
 	"bytes"
 	"cmp"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -35,8 +31,8 @@ const (
 var maySplit = regexp.MustCompile(`(?ims)%(?:25)*(?:0|u000)[ad]|%(?:25)*e5%(?:25)*98%(?:25)*8[ad]` +
 	`|\sHTTP/\d.*\sHTTP/\d|transfer.?encoding|^(?:upgrade|expect|connection)[ \t]*:`)
 
-// outcome is what became of a request. Without a response, Error says why none came.
-type outcome struct {
+// Outcome is what became of a request. Without a response, Error says why none came.
+type Outcome struct {
 	ID        int64  `json:"id"`
 	Error     string `json:"error,omitempty"`
 	Note      string `json:"note,omitempty"`
@@ -44,45 +40,39 @@ type outcome struct {
 	Response  []byte `json:"response,omitempty"`
 }
 
-// sendCommand is "owlpellet send": it reads a request from stdin, sends exactly these
-// bytes, records the exchange and prints the outcome as JSON.
-func sendCommand(args []string) error {
-	flags := flag.NewFlagSet("send", flag.ExitOnError)
-	history := flags.String("history", "", "SQLite file for the recorded traffic (default ~/.owlpellet/history.db)")
-	target := flags.String("target", "", "host:port to send to")
-	isTLS := flags.Bool("tls", false, "speak TLS with the target")
-	own := flags.Int("own-port", 48080, "port of the proxy, which is no target")
-	upstream := flags.String("upstream", "", "host:port of an HTTP proxy that is the way out")
-	limit := flags.Duration("limit", 30*time.Second, "how long to wait for the answer")
-	_ = flags.Parse(args)
-	host, port, err := splitAddress(*target, 0)
+// SendOptions say where a request goes and where it is recorded.
+type SendOptions struct {
+	History  string        // SQLite file for the recorded traffic
+	Target   string        // host:port to send to
+	TLS      bool          // speak TLS with the target
+	OwnPort  int           // port of the proxy, which is no target
+	Upstream string        // host:port of an HTTP proxy that is the way out, or nothing
+	Limit    time.Duration // how long to wait for the answer
+}
+
+// Send sends exactly these bytes and records the exchange.
+func Send(request []byte, options SendOptions) (Outcome, error) {
+	host, port, err := splitAddress(options.Target, 0)
 	if err != nil || port == 0 {
-		return errors.Join(errors.New("send needs -target HOST:PORT"), err)
-	}
-	if *history == "" {
-		*history = filepath.Join(privateFolder(), "history.db")
-	}
-	request, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return err
+		return Outcome{}, errors.Join(errors.New("the target has to be HOST:PORT"), err)
 	}
 	if len(request) == 0 {
-		return errors.New("there is no request on stdin")
+		return Outcome{}, errors.New("there is no request to send")
 	}
-	p := newProxy(nil, newCollector(), *own)
-	p.upstream = *upstream
-	db, err := openHistory(*history) // before anything is sent, which must not happen in vain
+	p := newProxy(nil, newCollector(), options.OwnPort)
+	p.upstream = options.Upstream
+	db, err := openHistory(options.History) // before anything is sent, which must not happen in vain
 	if err != nil {
-		return fmt.Errorf("nothing was sent, the history cannot be opened: %w", err)
+		return Outcome{}, fmt.Errorf("nothing was sent, the history cannot be opened: %w", err)
 	}
 	defer db.Close()
-	exchanges, left, elapsed := p.send(host, port, *isTLS, request, *limit)
+	exchanges, left, elapsed := p.send(host, port, options.TLS, request, options.Limit)
 	found, err := keep(db, exchanges, left)
 	if err != nil {
-		return err
+		return Outcome{}, err
 	}
 	found.ElapsedMS = elapsed.Milliseconds()
-	return json.NewEncoder(os.Stdout).Encode(found)
+	return found, nil
 }
 
 // newCollector is a recorder that keeps the finished exchanges in memory.
@@ -92,15 +82,15 @@ func newCollector() *recorder {
 
 // keep stores the exchanges. The first one is the outcome, the others are named in its note,
 // with the number of those that were left out.
-func keep(db querier, exchanges []finished, left int) (outcome, error) {
-	var found outcome
+func keep(db querier, exchanges []finished, left int) (Outcome, error) {
+	var found Outcome
 	var more []string
 	for i, e := range exchanges {
 		row := e.safeRow()
 		row[columnSource] = "replay"
 		id, err := insertRow(db, row)
 		if err != nil {
-			return outcome{}, fmt.Errorf("the request was sent, but could not be recorded: %w", err)
+			return Outcome{}, fmt.Errorf("the request was sent, but could not be recorded: %w", err)
 		}
 		if i > 0 {
 			more = append(more, fmt.Sprint(id))

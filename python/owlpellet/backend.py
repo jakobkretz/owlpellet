@@ -29,7 +29,7 @@ class ProxyError(Exception):
     """The proxy refused a call or failed at it, for example over a bad filter."""
 
 
-# From the proxy, see cutNote in session.go.
+# From the proxy, see cutNote in internal/proxy/session.go.
 _CUT_BODY = "bytes of the request body were recorded"
 
 

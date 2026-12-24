@@ -469,7 +469,7 @@ def _robustness(folder: Path, files: tuple[str, str]) -> dict[str, bool]:
         largest = _recorded(folder, "SELECT max(response_length) FROM exchanges")
         found["a compressed bomb of 512 MB is cut"] = (
             largest < 11 << 20
-        )  # bodyLimit in framing.go, and a head
+        )  # bodyLimit in internal/proxy/framing.go, and a head
         found["and takes less than 150 MB as well"] = _memory(process) - before < 150
         with _connect(TARGET, PROXY) as connection:
             head = b"POST /early HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n"
@@ -566,7 +566,7 @@ def _build(image: str, folder: Path) -> None:
     asked = ["docker", "image", "inspect", "-f", "{{.Architecture}}", image]
     arch = subprocess.run(asked, capture_output=True, text=True, check=True).stdout.strip()
     subprocess.run(
-        ["go", "build", "-trimpath", "-o", str(folder / "owlpellet"), "."],
+        ["go", "build", "-trimpath", "-o", str(folder / "owlpellet"), "./cmd/owlpellet"],
         cwd=ROOT,
         env={**os.environ, "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": arch},
         check=True,
