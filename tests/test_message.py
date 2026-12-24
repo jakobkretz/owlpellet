@@ -232,6 +232,55 @@ def test_an_impossible_url_is_an_error(url: str) -> None:
         modified(_INFO, _RAW, {"url": url})
 
 
+def test_another_method_changes_nothing_else() -> None:
+    assert _sent(method="PUT") == _RAW.replace(b"POST", b"PUT", 1)
+    assert _sent(method="pOsT") == _RAW.replace(b"POST", b"pOsT", 1)
+    assert _sent(b"GET\r\n\r\n", method="PUT") == b"PUT\r\n\r\n"
+
+
+@pytest.mark.parametrize("method", ["", "GET /admin", "GET\r\nX: 1", "GET\x00", None, 1])
+def test_a_method_is_one_word(method: object) -> None:
+    with pytest.raises(ProxyError, match="one word"):
+        _sent(method=method)
+
+
+def test_none_removes_every_header_of_a_name() -> None:
+    assert _sent(headers={"x-two": None}) == _RAW.replace(b"X-Two:a\r\nX-Two:  b \r\n", b"")
+    assert _sent(headers={"X-None": None}) == _RAW
+    assert _sent(headers={"HOST": None}) == _RAW.replace(b"hOsT: shop.test\r\n", b"")
+    assert b"\r\nHost:" not in _sent(url="https://other.test/", headers={"Host": None})
+
+
+def test_a_removed_header_takes_its_folded_lines_along() -> None:
+    raw = b"GET / HTTP/1.1\r\nA: 1\r\nAuthorization: x\r\n secret: y\r\n\tz\r\nB: 2\r\n c\r\n\r\n"
+    left = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n c\r\n\r\n"
+    assert _sent(raw, headers={"Authorization": None}) == left
+
+
+def test_removed_framing_and_a_new_body() -> None:
+    assert b"ength" not in _sent(headers={"Content-Length": None}, body="long")
+    chunked = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    changed = _sent(chunked, headers={"Transfer-Encoding": None}, body="long")
+    assert changed == b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nlong"
+
+
+def test_none_removes_cookies_and_parameters() -> None:
+    assert _sent(cookies={"sid": None}) == _RAW.replace(b"sid=1; ", b"")
+    no_cookies = _RAW.replace(b"Cookie: sid=1; lang=en\r\n", b"")
+    assert _sent(cookies={"sid": None, "lang": None}) == no_cookies
+    assert _sent(headers={"Cookie": None}) == no_cookies
+    assert b"\r\nCookie: a=2\r\n" in _sent(headers={"Cookie": None}, cookies={"a": 2})
+    assert _sent(params={"id": None}) == _RAW.replace(b"?id=1", b"")
+    assert _sent(params={"other": None}) == _RAW
+
+
+def test_a_removed_header_stays_away_when_values_are_filled_in() -> None:
+    changes = {"headers": {"Host": None, "Content-Length": None}}
+    draft = modified(_INFO, _RAW, changes)
+    filled = draft.filled("https://other.test/api/orders?id=1", draft.request.headers, "a=22")
+    assert {name.lower() for name in filled.request.headers} == {"cookie", "x-two"}
+
+
 def test_a_misspelled_change_is_an_error_not_an_unchanged_request() -> None:
     with pytest.raises(ProxyError, match=r"'header'.*url, params, headers, body, cookies"):
         modified(_INFO, _RAW, {"header": {"A": "b"}})

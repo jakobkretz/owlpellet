@@ -2,6 +2,10 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
+## Unreleased
+
+- `repeat_request` can change the `method`, and `None` as a value removes a header, parameter or cookie. Before, `None` was sent as the text "None".
+
 ## 0.1.0 - 2026-12-24
 
 First version, split out of [amberowl](https://github.com/jakobkretz/amberowl).

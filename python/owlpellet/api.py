@@ -127,8 +127,9 @@ def view_request(request_id: str | int) -> Exchange:
 def repeat_request(
     request_id: str | int, modifications: dict[str, Any] | None = None
 ) -> ReplayOutcome:
-    """Send a recorded request again, changed by ``url``, ``params``, ``headers``,
-    ``body`` or ``cookies``. Everything else stays byte for byte the same.
+    """Send a recorded request again, changed by ``method``, ``url``, ``params``,
+    ``headers``, ``body`` or ``cookies``. Everything else stays byte for byte the same.
+    ``None`` as the value of a parameter, header or cookie removes it.
 
     ``.response_raw`` holds the answer, ``.request_id`` the id of the new exchange.
     """
