@@ -58,7 +58,7 @@ func (w *webSocket) read(m *messages, isClient bool, p []byte, now time.Time) {
 			}
 			m.begin(now)
 		}
-		n := int(min(m.left, uint64(len(p))))
+		n := int(min(m.left, uint64(len(p)))) //nolint:gosec // no more than len(p)
 		if !m.control {
 			part := p[:n]
 			if m.mask != nil {

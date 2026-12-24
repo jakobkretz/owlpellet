@@ -21,7 +21,7 @@ func (p *proxy) secure(target *net.TCPConn, address string, hello *tls.ClientHel
 	var problem error
 	if _, old := p.old.Load(address); !old {
 		conn := tls.Client(target, &tls.Config{
-			InsecureSkipVerify: true, //nolint:gosec // targets of a test often have bad certificates
+			InsecureSkipVerify: true, // targets of a test often have bad certificates
 			ServerName:         hello.ServerName,
 			NextProtos:         hello.SupportedProtos,
 			ClientSessionCache: p.sessions,
@@ -39,7 +39,10 @@ func (p *proxy) secure(target *net.TCPConn, address string, hello *tls.ClientHel
 	target.Close()
 	conn, protocol, err := p.openSSL(address, hello)
 	if err != nil {
-		return nil, "", fmt.Errorf("TLS with the target failed: %v; %w", problem, err)
+		if problem != nil {
+			err = fmt.Errorf("%w; %w", problem, err)
+		}
+		return nil, "", fmt.Errorf("TLS with the target failed: %w", err)
 	}
 	if !interrupted(problem) {
 		p.old.Store(address, true)

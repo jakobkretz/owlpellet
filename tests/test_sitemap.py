@@ -9,7 +9,7 @@ import pytest
 from owlpellet.backend import ProxyError
 from owlpellet.history_store import Answer, HistoryStore, Recording
 from owlpellet.sitemap import Place
-from tests.fakes import StoreBackend
+from tests.fakes import Traffic
 
 
 if TYPE_CHECKING:
@@ -18,17 +18,17 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-def traffic(tmp_path: Path) -> StoreBackend:
-    return StoreBackend(tmp_path)
+def traffic(tmp_path: Path) -> Traffic:
+    return Traffic(tmp_path)
 
 
 @pytest.fixture
-def store(traffic: StoreBackend) -> Iterator[HistoryStore]:
+def store(traffic: Traffic) -> Iterator[HistoryStore]:
     with HistoryStore(traffic.path) as opened:
         yield opened
 
 
-def _get(traffic: StoreBackend, path: str, status: int | None = 200, **more: Any) -> None:
+def _get(traffic: Traffic, path: str, status: int | None = 200, **more: Any) -> None:
     method = more.pop("method", "GET")
     response = None if status is None else f"HTTP/1.1 {status} X\r\n\r\n"
     traffic.add(f"{method} {path} HTTP/1.1\r\n\r\n", response, **more)
@@ -38,7 +38,7 @@ def _ids(page: dict[str, Any]) -> list[str]:
     return [entry["id"] for entry in page["entries"]]
 
 
-def test_hosts_folders_and_endpoints(traffic: StoreBackend, store: HistoryStore) -> None:
+def test_hosts_folders_and_endpoints(traffic: Traffic, store: HistoryStore) -> None:
     for path in ("/", "/api/users", "/api/users", "/api/v2/a", "/about"):
         _get(traffic, path)
     _get(traffic, "/api/users", 201, method="POST")
@@ -62,7 +62,7 @@ def test_hosts_folders_and_endpoints(traffic: StoreBackend, store: HistoryStore)
     assert len(store.sitemap(parent_id="https://shop.test:443/", depth="ALL")["entries"]) == 5
 
 
-def test_an_id_can_be_written_by_hand(traffic: StoreBackend, store: HistoryStore) -> None:
+def test_an_id_can_be_written_by_hand(traffic: Traffic, store: HistoryStore) -> None:
     _get(traffic, "/api/users")
     _get(traffic, "/apiary")
     for written in ("https://shop.test/api", "https://SHOP.test:443/api/"):
@@ -89,7 +89,7 @@ def test_an_id_is_read_as_it_was_written(entry_id: str) -> None:
 
 
 def test_guesses_that_found_nothing_are_counted_not_shown(
-    traffic: StoreBackend, store: HistoryStore
+    traffic: Traffic, store: HistoryStore
 ) -> None:
     _get(traffic, "/real")
     _get(traffic, "/login", 403)
@@ -109,7 +109,7 @@ def test_guesses_that_found_nothing_are_counted_not_shown(
     assert page["hidden_without_content"] == 51
 
 
-def test_a_long_list_comes_in_pages(traffic: StoreBackend, store: HistoryStore) -> None:
+def test_a_long_list_comes_in_pages(traffic: Traffic, store: HistoryStore) -> None:
     for number in range(65):
         _get(traffic, f"/p{number:02}")
     pages = [store.sitemap(parent_id="https://shop.test/", page=page) for page in (1, 2, 3, 4)]
@@ -135,7 +135,7 @@ def test_a_long_list_comes_in_pages(traffic: StoreBackend, store: HistoryStore) 
     ],
 )
 def test_an_endpoint_names_its_inputs(
-    traffic: StoreBackend, store: HistoryStore, content_type: str, body: str, names: list[str]
+    traffic: Traffic, store: HistoryStore, content_type: str, body: str, names: list[str]
 ) -> None:
     traffic.add(f"POST /form?q=1&empty HTTP/1.1\r\nContent-Type: {content_type}\r\n\r\n{body}")
     entry = store.sitemap_entry("POST https://shop.test/form")["entry"]
@@ -144,9 +144,7 @@ def test_an_endpoint_names_its_inputs(
     assert entry["related_requests"]["requests"][0]["query"] == "q=1&empty"
 
 
-def test_only_the_content_type_says_what_a_body_is(
-    traffic: StoreBackend, store: HistoryStore
-) -> None:
+def test_only_the_content_type_says_what_a_body_is(traffic: Traffic, store: HistoryStore) -> None:
     form = '--x\r\nContent-Disposition: form-data; name="f"'
     kind = "Accept: application/json\r\nContent-Type: multipart/form-data; boundary=x"
     traffic.add(f"POST /form HTTP/1.1\r\n{kind}\r\n\r\n{form}")
@@ -160,7 +158,7 @@ def test_only_the_content_type_says_what_a_body_is(
     ids=["many fields", "large body"],
 )
 def test_inputs_that_were_not_all_read_are_no_secret(
-    traffic: StoreBackend, store: HistoryStore, body: str
+    traffic: Traffic, store: HistoryStore, body: str
 ) -> None:
     form = "Content-Type: application/x-www-form-urlencoded"
     traffic.add(f"POST /form HTTP/1.1\r\n{form}\r\n\r\n{body}")
@@ -172,14 +170,12 @@ def test_inputs_that_were_not_all_read_are_no_secret(
     assert "parameters_note" not in small
 
 
-def test_websocket_messages_are_no_endpoints(traffic: StoreBackend, store: HistoryStore) -> None:
+def test_websocket_messages_are_no_endpoints(traffic: Traffic, store: HistoryStore) -> None:
     traffic.add("GET /ws HTTP/1.1\r\n\r\n", protocol="websocket", method="WEBSOCKET")
     assert store.sitemap()["entries"] == []
 
 
-def test_a_folder_does_not_swallow_its_neighbours(
-    traffic: StoreBackend, store: HistoryStore
-) -> None:
+def test_a_folder_does_not_swallow_its_neighbours(traffic: Traffic, store: HistoryStore) -> None:
     # In LIKE and GLOB patterns these characters would match others.
     for path in ("/a_b/x", "/aXb/y", "/a%/z", "/a*/w", "/[a]/v"):
         _get(traffic, path)

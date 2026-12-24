@@ -4,8 +4,9 @@ A security test has to know what it sends, so ``modified`` replaces only what it
 every other line and byte stays as it was recorded. Text is decoded with
 ``surrogateescape``, which gives the same bytes back; ``printable`` is for showing it.
 
-Only the standard library is used. It knows
-no secrets: a caller that has some says what to keep and what to mask.
+A program that keeps secrets away from whoever writes the changes, for example from an
+AI agent, lets them write placeholders. ``modified`` leaves these readable, ``Draft.filled``
+puts the values in right before the request is sent, and ``response_summary`` masks them.
 """
 
 from __future__ import annotations
@@ -170,7 +171,7 @@ class Draft:
         return _target(self.url)
 
     def filled(self, url: str, headers: dict[str, str], body: str) -> Draft:
-        """The same with the values that a secret vault has filled in."""
+        """The same with real values in the place of placeholders."""
         request = self.request
         changed = {k: v for k, v in headers.items() if request.headers.get(k) != v}
         if changed:

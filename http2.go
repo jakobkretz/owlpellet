@@ -32,7 +32,6 @@ type http2 struct {
 	s              *session
 	client, target *frames
 	streams        map[uint32]*exchange
-	pushed         *exchange
 	noPush         bool // the target was told not to promise streams
 }
 
