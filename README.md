@@ -4,7 +4,7 @@ A recording HTTP proxy for security testing. It passes traffic on byte for byte,
 
 An owl pellet holds what the owl ate, intact, and is taken apart to see it. owlpellet does that with traffic.
 
-- **Exact.** Odd headers, broken requests and unusual framing reach the target as they were sent. The proxy takes apart only a copy.
+- **Exact.** Odd headers, broken requests and unusual framing reach the target as they were sent, apart from one small change to plain HTTP requests that the guide describes. The proxy takes apart only a copy.
 - **Complete.** HTTP/1.1, HTTP/2, gRPC and WebSocket, with and without TLS.
 - **Searchable.** A small search language over the whole history: `host=shop.test status>=400 -ext=js`.
 - **Repeatable.** Send a recorded request again with one parameter changed and everything else untouched, or send any bytes you like.

@@ -42,7 +42,8 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - Headers that HTTP/2 forbids (`connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`) are sent when a request goes over HTTP/2, so a test can see what the target does with them.
 - If the target answers before it has taken the whole request or body, the `note` says how many bytes were sent.
 - A request whose body was cut in the record is not sent again, unless `modifications` holds a new `body`. A recorded WebSocket message cannot be repeated.
-- A request that gets no answer within 30 seconds ends with an error that says so.
+- A repeated request (`repeat_request` or `owlpellet send`) that gets no answer within 30 seconds ends with an error that says so. The proxy itself has no such limit.
+- For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` header. Nothing else changes.
 - owlpellet has no list of allowed targets. It sends to whatever it is asked to.
 
 ## Searching
@@ -119,7 +120,7 @@ Put a value with spaces, parentheses or quotes into double quotes. Inside double
 
 The index only narrows a search. Every hit is compared with the entry itself, and entries that are not indexed yet are read as before. The results are the same with a current index, an old one or none. `tests/test_history_index.py` checks this.
 
-Always read, never indexed: entries over 2 MB, and entries with NUL bytes.
+Always read, never indexed: entries over 2 MiB, and entries with NUL bytes.
 
 The index does not help:
 
@@ -179,7 +180,7 @@ The environment says where things are:
 Named filters for `scope_id` of the other functions. They change only what is shown, never what may be sent.
 
 - `action` is `list`, `get`, `create`, `update` or `delete`.
-- Patterns use glob wildcards: `*`, `?`, `[abc]`, `[a-z]` and `[^abc]`.
+- Patterns use glob wildcards: `*`, `?`, `[abc]`, `[a-z]` and `[!abc]`.
 - A pattern with a slash is compared with host and path. Any other pattern is compared with the host. The denylist also compares the file name, so `*.gif` hides images.
 - An empty allowlist allows everything. The denylist always overrides the allowlist.
 

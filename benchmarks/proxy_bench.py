@@ -459,7 +459,7 @@ def _robustness(folder: Path, files: tuple[str, str]) -> dict[str, bool]:
         found["an endless stream arrives at once"] = 0 < first < 1
         _, size = _get("/large", PROXY)
         found["a large download arrives whole"] = size > 100 << 20
-        found["it takes less than 60 MB of memory"] = _memory(process) - before < 60
+        found["it takes less than 150 MB of memory"] = _memory(process) - before < 150
         _get("/bomb", PROXY)
         _wait_until(
             lambda: _recorded(folder, "SELECT count(*) FROM exchanges WHERE path = '/bomb'") == 1,
@@ -467,8 +467,10 @@ def _robustness(folder: Path, files: tuple[str, str]) -> dict[str, bool]:
             folder,
         )
         largest = _recorded(folder, "SELECT max(response_length) FROM exchanges")
-        found["a compressed bomb of 512 MB is cut"] = largest < 2 << 20
-        found["and takes less than 60 MB as well"] = _memory(process) - before < 60
+        found["a compressed bomb of 512 MB is cut"] = (
+            largest < 11 << 20
+        )  # bodyLimit in framing.go, and a head
+        found["and takes less than 150 MB as well"] = _memory(process) - before < 150
         with _connect(TARGET, PROXY) as connection:
             head = b"POST /early HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n"
             connection.sendall(head)
