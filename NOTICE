@@ -1,0 +1,7 @@
+owlpellet
+Copyright 2026 Jakob Kretz
+
+owlpellet was written for amberowl (https://github.com/jakobkretz/amberowl), a fork of
+Strix (https://github.com/usestrix/strix), Copyright 2025 OmniSecure Inc., licensed under
+the Apache License 2.0. The names and arguments of several Python functions, such as
+repeat_request with its modifications, follow the proxy tools of Strix.

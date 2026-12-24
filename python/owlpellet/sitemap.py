@@ -2,7 +2,7 @@
 
 An endpoint is a method and a path. Its id is written like the request,
 ``GET https://shop.test:443/api/orders``, and the id of a folder ends with a slash,
-``https://shop.test:443/api/``, so an agent can also write an id itself.
+``https://shop.test:443/api/``, so an id can also be written by hand.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl
 
-from strix.tools.proxy.backend import ProxyError
+from owlpellet.backend import ProxyError
 
 
 PAGE_SIZE = 30

@@ -1,0 +1,358 @@
+"""The real proxy, the real history and the Python side, against a local target."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import json
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+import owlpellet
+from owlpellet import api
+from tests.running import ROOT, Running, ask, free_port, running_proxy
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
+
+
+class _Shop(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        sent = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        said = {"path": self.path, "body": sent, "user": self.headers.get("X-User", "")}
+        body = json.dumps(said).encode()
+        self.send_response(404 if self.path.startswith("/nothing") else 200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET  # noqa: N815
+
+    def log_message(self, *_: Any) -> None:
+        pass
+
+
+@pytest.fixture(scope="module")
+def shop() -> Iterator[int]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Shop)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+def _use(monkeypatch: pytest.MonkeyPatch, proxy: Running) -> None:
+    for name, value in proxy.environment.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.fixture
+def proxy(tmp_path: Path, program: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Running]:
+    with running_proxy(tmp_path, program) as running:
+        _use(monkeypatch, running)
+        yield running
+
+
+@pytest.fixture
+def serve(proxy: Running) -> Iterator[subprocess.Popen[bytes]]:
+    with proxy.start("serve") as process:
+        yield process
+        process.kill()
+
+
+def _through(proxy: Running, raw: bytes) -> bytes:
+    """What a client of the proxy gets for these bytes."""
+    with socket.create_connection(("127.0.0.1", proxy.port), timeout=20) as client:
+        client.sendall(raw)
+        client.shutdown(socket.SHUT_WR)
+        return b"".join(iter(lambda: client.recv(65536), b""))
+
+
+def _browse(proxy: Running, port: int, path: str, headers: str = "", body: str = "") -> None:
+    method = "POST" if body else "GET"
+    length = f"Content-Length: {len(body)}\r\n" if body else ""
+    answer = _through(
+        proxy,
+        f"{method} http://127.0.0.1:{port}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"{headers}{length}Connection: close\r\n\r\n{body}".encode(),
+    )
+    assert answer.startswith(b"HTTP/1.1 "), answer
+
+
+def _until(done: Callable[[], bool]) -> None:
+    """An exchange is recorded after the client has its answer."""
+    deadline = time.monotonic() + 20
+    while not done():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def _recorded(count: int) -> None:
+    _until(lambda: owlpellet.list_requests().total == count)
+
+
+def _body(outcome: Any) -> dict[str, Any]:
+    said: dict[str, Any] = json.loads(outcome.response_raw.partition(b"\r\n\r\n")[2])
+    return said
+
+
+def test_browse_find_change_and_send_again(proxy: Running, shop: int) -> None:
+    _browse(proxy, shop, "/api/orders?id=1", "X-User: alice\r\nx-ODD:  kept \r\n")
+    _browse(proxy, shop, "/nothing")
+    _recorded(2)
+
+    found = owlpellet.list_requests("path:/api status=200")
+    assert found.total == 1
+    number = found.rows[0].request.id
+    seen = owlpellet.view_request(number)
+    assert b"x-ODD:  kept \r\n" in (seen.request_raw or b"")
+    assert b'"user": "alice"' in (seen.response_raw or b"")
+
+    changes = {"params": {"id": "2"}, "headers": {"X-User": "bob"}}
+    replay = owlpellet.repeat_request(number, changes)
+    assert replay.ok, replay
+    assert (_body(replay)["path"], _body(replay)["user"]) == ("/api/orders?id=2", "bob")
+    shown = owlpellet.response_summary(replay.response_raw)
+    assert shown is not None
+    assert shown["status_code"] == 200
+
+    replays = owlpellet.list_requests("source=replay")
+    assert [row.request.id for row in replays.rows] == [replay.request_id]
+    sent = owlpellet.view_request(replay.request_id or "")
+    assert b"x-ODD:  kept \r\n" in (sent.request_raw or b"")
+
+
+def test_sitemap_and_scopes(proxy: Running, shop: int) -> None:
+    _browse(proxy, shop, "/api/orders", body="a=1&b=2")
+    _browse(proxy, shop, "/nothing")
+    _recorded(2)
+    root = f"http://127.0.0.1:{shop}/"
+
+    assert [entry["id"] for entry in owlpellet.list_sitemap()["entries"]] == [root]
+    below = owlpellet.list_sitemap(root, depth="ALL")
+    assert [entry["id"] for entry in below["entries"]] == [f"POST {root}api/orders"]
+    assert below["hidden_without_content"] == 1
+    entry = owlpellet.view_sitemap_entry(f"POST {root}api/orders")
+    assert entry["entry"]["requests"] == 1
+
+    made: Any = owlpellet.scope_rules("create", scope_name="x", denylist=["127.*"])
+    assert owlpellet.list_requests(scope_id=made.id).rows == []
+    changed: Any = owlpellet.scope_rules(
+        "update", scope_id=made.id, scope_name="b", allowlist=["b.*"], denylist=["c.*"]
+    )
+    assert (changed.name, changed.allowlist, changed.denylist) == ("b", ["b.*"], ["c.*"])
+    assert owlpellet.scope_rules("get", scope_id=made.id) == changed
+    assert owlpellet.scope_rules("list") == [changed]
+    owlpellet.scope_rules("delete", scope_id=made.id)
+    assert owlpellet.scope_rules("get", scope_id=made.id) is None
+
+
+def test_a_dead_target_is_no_answer(proxy: Running) -> None:
+    dead = free_port()
+    answer = _through(proxy, f"GET http://127.0.0.1:{dead}/ HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    assert answer.startswith(b"HTTP/1.1 502 ")
+    assert b"owlpellet: " in answer
+    _recorded(1)
+    (row,) = owlpellet.list_requests("-status:*").rows
+    assert row.response is None
+    assert "refused" in (owlpellet.view_request(row.request.id).note or "")
+    replay = owlpellet.repeat_request(row.request.id)
+    assert not replay.ok
+    assert "refused" in (replay.error or "")
+
+
+def test_exactly_these_bytes_are_sent(proxy: Running, shop: int) -> None:
+    raw = b"GET /raw HTTP/1.1\r\nHost: x\r\nX-Bad : 1\r\n\r\n"
+    sent = owlpellet.send_request(raw, host="127.0.0.1", port=shop, is_tls=False)
+    assert owlpellet.view_request(sent.request_id or "").request_raw == raw
+    assert proxy.history.stat().st_mode & 0o77 == 0
+
+
+def test_searches_replays_and_traffic_at_the_same_time(proxy: Running, shop: int) -> None:
+    def load() -> None:
+        for number in range(60):
+            _browse(proxy, shop, f"/load/{number}")
+
+    def replay(number: int) -> Any:
+        raw = f"GET /r{number} HTTP/1.1\r\nHost: x\r\n\r\n".encode()
+        return owlpellet.send_request(raw, host="127.0.0.1", port=shop, is_tls=False)
+
+    _browse(proxy, shop, "/first")
+    _recorded(1)
+    with ThreadPoolExecutor(17) as pool:
+        loading = pool.submit(load)
+        replays = [pool.submit(replay, number) for number in range(8)]
+        lists = [pool.submit(owlpellet.list_requests, "host=127.0.0.1") for _ in range(8)]
+        for number, sent in enumerate(replays):
+            assert _body(sent.result())["path"] == f"/r{number}"
+        assert all(page.result().rows for page in lists)
+        loading.result()
+    _recorded(69)
+
+
+def test_a_large_upload_is_repeated_whole(proxy: Running, shop: int) -> None:
+    body = "x" * 3_000_000
+    _browse(proxy, shop, "/upload", body=body)
+    _recorded(1)
+    replay = owlpellet.repeat_request(1, {"headers": {"X-User": "b"}})
+    assert _body(replay)["body"] == body
+    sent = owlpellet.view_request(replay.request_id or "")
+    assert (sent.request_raw or b"").endswith(b"\r\n\r\n" + body.encode())
+    assert sent.note is None
+
+
+def test_a_request_recorded_in_part_is_not_repeated(proxy: Running, shop: int) -> None:
+    """The proxy and the Python side have to agree on how that is noted."""
+    _browse(proxy, shop, "/upload", body="x" * (10 * 1024 * 1024 + 1))
+    _recorded(1)
+    with pytest.raises(owlpellet.ProxyError, match="not complete"):
+        owlpellet.repeat_request(1)
+    assert owlpellet.repeat_request(1, {"body": "short"}).ok
+
+
+def test_a_restarted_proxy_continues_the_history(
+    tmp_path: Path, program: Path, shop: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with running_proxy(tmp_path, program) as first:
+        _browse(first, shop, "/one")
+    (tmp_path / "ca").rename(tmp_path / "old-ca")
+    with running_proxy(tmp_path, program) as second:
+        _use(monkeypatch, second)
+        _browse(second, shop, "/two")
+        _recorded(2)
+    paths = [row.request.path for row in owlpellet.list_requests(sort_order="asc").rows]
+    assert paths == ["/one", "/two"]
+
+
+def test_everything_goes_through_the_upstream_proxy(
+    tmp_path: Path, program: Path, shop: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with (
+        running_proxy(tmp_path / "out", program) as out,
+        running_proxy(tmp_path / "in", program, f"127.0.0.1:{out.port}") as inner,
+    ):
+        _use(monkeypatch, inner)
+        _browse(inner, shop, "/browsed")
+        _recorded(1)
+        assert owlpellet.repeat_request(1, {"params": {"again": "1"}}).ok
+        _use(monkeypatch, out)
+        _recorded(2)
+        rows = owlpellet.list_requests(sort_order="asc").rows
+    assert [(r.request.path, r.request.query) for r in rows] == [
+        ("/browsed", ""),
+        ("/browsed", "again=1"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("script", "problem"),
+    [("echo no history >&2; exit 1", "The sender failed: no history"), ("sleep 5", "did not end")],
+)
+def test_a_sender_that_fails_is_no_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, problem: str
+) -> None:
+    broken = tmp_path / "sender"
+    broken.write_text(f"#!/bin/sh\n{script}\n")
+    broken.chmod(0o700)
+    monkeypatch.setenv("OWLPELLET_PROXY", str(broken))
+    monkeypatch.setattr(api, "_SENDER_SECONDS", 0.5)
+    with pytest.raises(owlpellet.ProxyError, match=problem):
+        owlpellet.send_request(b"GET /", host="a", port=80, is_tls=False)
+
+
+def test_nothing_is_sent_to_the_proxy_itself(proxy: Running) -> None:
+    raw = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    sent = owlpellet.send_request(raw, host="127.0.0.1", port=proxy.port, is_tls=False)
+    assert not sent.ok
+    assert sent.error
+
+
+def test_a_missing_sender_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OWLPELLET_PROXY", "/nowhere/owlpellet")
+    with pytest.raises(owlpellet.ProxyError, match="/nowhere/owlpellet cannot be started"):
+        owlpellet.send_request(b"GET /", host="a", port=80, is_tls=False)
+
+
+# --- calls of another program ---
+
+
+def test_another_program_is_answered(
+    proxy: Running, shop: int, serve: subprocess.Popen[bytes]
+) -> None:
+    assert ask(serve, "wait") == {"id": 7, "result": None}
+    raw = b"POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 400000\r\n\r\n" + b"x" * 400_000
+    target = {"host": "127.0.0.1", "port": shop, "is_tls": False}
+    sent = ask(serve, "replay", raw=base64.b64encode(raw).decode(), target=target)["result"]
+    assert b"x" * 400_000 in base64.b64decode(sent["response_raw"])
+    found = ask(serve, "get_exchange", request_id=sent["request_id"])["result"]
+    assert base64.b64decode(found["request_raw"]) == raw
+    assert ask(serve, "list_requests", filter_="source=replay")["result"]["total"] == 1
+    assert "Try: status=1" in ask(serve, "list_requests", filter_="statuss=1")["error"]
+
+
+def test_a_search_that_hangs_is_ended(
+    proxy: Running, shop: int, serve: subprocess.Popen[bytes]
+) -> None:
+    """Python cannot interrupt a regular expression, so the process has to end."""
+    _browse(proxy, shop, f"/{'a' * 60}")
+    _recorded(1)
+    assert ask(serve, "list_requests", seconds=1, filter_='path~"(a+)+$b"') is None
+    assert serve.wait(10) != 0
+
+
+def test_a_proxy_that_is_down_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OWLPELLET_ADDRESS", f"127.0.0.1:{free_port()}")
+    monkeypatch.setattr(api, "_START_SECONDS", 0.2)
+    with pytest.raises(owlpellet.ProxyError, match="did not start"):
+        api._wait_for_proxy()
+
+
+def test_the_index_is_kept_current_and_repaired(proxy: Running, shop: int) -> None:
+    file = proxy.history.with_name("history-index.db")
+
+    def indexed(count: int) -> bool:
+        with contextlib.suppress(sqlite3.Error), closing(sqlite3.connect(file)) as raw:
+            return bool(raw.execute("SELECT indexed FROM state").fetchone() == (count,))
+        return False
+
+    _browse(proxy, shop, "/one")
+    file.write_bytes(b"no database" * 1000)
+    with proxy.start("index") as process:
+        try:
+            _until(lambda: indexed(1))
+            _browse(proxy, shop, "/two")
+            _until(lambda: indexed(2))
+        finally:
+            process.kill()
+    assert owlpellet.list_requests("/two").total == 1
+
+
+def test_only_the_standard_library_is_needed() -> None:
+    # -I -S: no installed package is importable.
+    code = f"import sys; sys.path.insert(0, {str(ROOT / 'python')!r}); import owlpellet"
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-I", "-S", "-c", code], capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_wrong_arguments_show_the_usage() -> None:
+    done = subprocess.run(
+        [sys.executable, "-m", "owlpellet"], capture_output=True, text=True, check=False
+    )
+    assert (done.returncode, done.stderr) == (2, "usage: python -m owlpellet serve | index\n")

@@ -1,8 +1,7 @@
-"""What amberowl needs from the proxy that records a scan's traffic.
+"""The types of the recorded traffic, and an interface to it for asynchronous programs.
 
-The proxy tools, the replaying tools and the coverage hints use only this
-interface. ``sandbox_backend.py`` implements it for the proxy in the sandbox. Only
-the standard library is used, so the module also works inside the sandbox.
+A program that reaches the history in another way, for example in a container, can
+implement ``ProxyBackend``. Only the standard library is used.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ class ProxyError(Exception):
     """The proxy refused a call or failed at it, for example over a bad filter."""
 
 
-# From the proxy, see cutNote in containers/proxy/session.go.
+# From the proxy, see cutNote in session.go.
 _CUT_BODY = "bytes of the request body were recorded"
 
 
@@ -139,7 +138,7 @@ class ReplayOutcome:
 
 @dataclass(frozen=True)
 class HistoryScope:
-    """A filter for the recorded traffic. It never limits what a scan may attack."""
+    """A filter for the recorded traffic. It never limits what may be sent."""
 
     id: str
     name: str
@@ -148,11 +147,11 @@ class HistoryScope:
 
 
 class ProxyBackend(Protocol):
-    """The recorded traffic of one scan, and replays into the target.
+    """The recorded traffic of one history, and replays into the target.
 
-    ``filter_`` is written in the language that the ``list_requests`` tool
-    explains to the agents. A call the proxy refuses raises ``ProxyError``;
-    timeouts and cancellations come through as they are. Agents call this at the
+    ``filter_`` is written in the language of ``history_filter``. A call the proxy
+    refuses raises ``ProxyError``;
+    timeouts and cancellations come through as they are. Callers may do so at the
     same time, so an implementation has to cope with concurrent calls.
     """
 
@@ -176,7 +175,7 @@ class ProxyBackend(Protocol):
     async def existing_ids(self, request_ids: list[str]) -> set[str]: ...
 
     async def replay(self, raw: bytes, target: Target) -> ReplayOutcome:
-        """Send exactly ``raw`` to ``target`` and record it. Callers check the scope before."""
+        """Send exactly ``raw`` to ``target`` and record it. It checks no scope."""
         ...
 
     async def sitemap(

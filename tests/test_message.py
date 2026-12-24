@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
-from strix.core.secrets_vault import SecretVault
-from strix.tools.proxy.backend import ProxyError, RequestInfo, Target
-from strix.tools.proxy.message import (
+from owlpellet.backend import ProxyError, RequestInfo, Target
+from owlpellet.message import (
     address,
     built,
     modified,
@@ -227,10 +227,8 @@ def test_a_response_is_shown_with_its_real_length() -> None:
 
 
 def test_a_secret_at_the_cut_of_a_response_is_masked() -> None:
-    vault = SecretVault()
-    vault.register("token", "tok-123456789")
     raw = b"HTTP/1.1 200 OK\r\n\r\n" + b"x" * 8186 + b"tok-123456789"
-    shown = response_summary(raw, mask=vault.mask)
+    shown = response_summary(raw, mask=lambda text: text.replace("tok-123456789", "***"))
     assert shown is not None
     assert "tok-" not in shown["body"]
 
@@ -251,3 +249,10 @@ def test_an_unreadable_response_is_none(raw: bytes | None) -> None:
 
 def test_bytes_that_are_no_text_can_be_shown() -> None:
     printable(parse_request(b"GET /\xff HTTP/1.1\r\n\r\n\xfe").body).encode()
+
+
+def test_a_placeholder_in_a_parameter_is_not_encoded() -> None:
+    changes = {"params": {"t": "{{key}} b"}}
+    kept = modified(_INFO, _RAW, changes, placeholders=re.compile(r"\{\{\w+\}\}"))
+    assert kept.url.endswith("t={{key}}+b")
+    assert modified(_INFO, _RAW, changes).url.endswith("t=%7B%7Bkey%7D%7D+b")

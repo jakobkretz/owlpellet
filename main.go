@@ -1,11 +1,10 @@
-// Command owlpellet passes a scan's HTTP traffic on, byte for byte, and records it.
+// Command owlpellet passes HTTP traffic on, byte for byte, and records it.
 //
 //	owlpellet -listen 127.0.0.1:48080 -history FILE -ca FOLDER
 //	owlpellet send -history FILE -target HOST:PORT [-tls] < REQUEST
 //
-// It runs inside the sandbox. The bytes go through unchanged; a copy of them is taken
-// apart and written to the history, a SQLite file that strix/tools/proxy/history_store.py
-// searches. An error in reading the copy therefore never changes the traffic.
+// The bytes go through unchanged; a copy of them is taken apart and written to the
+// history, a SQLite file that python/owlpellet/history_store.py searches. An error in reading the copy therefore never changes the traffic.
 package main
 
 import (

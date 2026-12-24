@@ -1,12 +1,12 @@
-"""The recorded traffic for tests of the tools: a real history, without a sandbox."""
+"""The recorded traffic for tests: a real history, without a proxy."""
 
 from __future__ import annotations
 
 import time
 from typing import TYPE_CHECKING, Any
 
-from strix.tools.proxy.backend import ReplayOutcome, Target
-from strix.tools.proxy.history_store import Answer, HistoryStore, Recording
+from owlpellet.backend import ReplayOutcome, Target
+from owlpellet.history_store import Answer, HistoryStore, Recording
 
 
 if TYPE_CHECKING:

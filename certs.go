@@ -20,7 +20,7 @@ import (
 
 const maxCertificates = 10000
 
-// authority signs the certificates that clients in the sandbox see.
+// authority signs the certificates that clients of the proxy see.
 type authority struct {
 	cert    *x509.Certificate
 	key     crypto.Signer

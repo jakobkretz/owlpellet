@@ -1,9 +1,16 @@
-"""Search and repeat the recorded traffic, for Python scripts in the sandbox.
+"""Search and repeat the recorded traffic from Python.
 
-    from proxy_api import list_requests, view_request, repeat_request
+    from owlpellet import list_requests, view_request, repeat_request
 
-The host runs this file too: ``proxy_api.py serve`` answers the calls of the proxy tools
-(see ``sandbox_backend.py``), and ``proxy_api.py index`` keeps the search index current.
+``python -m owlpellet serve`` answers the same calls for another program, over its
+input and output, and ``python -m owlpellet index`` keeps the search index current.
+The environment says where things are:
+
+    OWLPELLET_HISTORY   the history (default ~/.owlpellet/history.db)
+    OWLPELLET_PROXY     the program that sends (default owlpellet, on the PATH)
+    OWLPELLET_ADDRESS   where the proxy listens (default 127.0.0.1:48080)
+    OWLPELLET_UPSTREAM  host:port of an HTTP proxy that is the way out
+
 Only the standard library is used.
 """
 
@@ -22,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from strix.tools.proxy.backend import (
+from owlpellet.backend import (
     Exchange,
     HistoryPage,
     HistoryScope,
@@ -30,24 +37,33 @@ from strix.tools.proxy.backend import (
     ReplayOutcome,
     Target,
 )
-from strix.tools.proxy.history_store import HistoryStore
-from strix.tools.proxy.message import modified, response_summary
+from owlpellet.history_store import HistoryStore
+from owlpellet.message import modified, response_summary
 
 
 if TYPE_CHECKING:
-    from strix.tools.proxy.backend import SitemapDepth, SortBy, SortOrder
+    from owlpellet.backend import SitemapDepth, SortBy, SortOrder
 
 
-PROXY = ("127.0.0.1", 48080)
-HISTORY = Path("/home/pentester/.amberowl-proxy/history.db")
-_SENDER = "/usr/local/bin/owlpellet"
+_ADDRESS = "127.0.0.1:48080"
+_SENDER = "owlpellet"
 _ANSWER_SECONDS = 30
 _SENDER_SECONDS = 150  # connecting and TLS have limits of their own
 _START_SECONDS = 40.0
 
 
+def _history() -> Path:
+    named = os.environ.get("OWLPELLET_HISTORY")
+    return Path(named) if named else Path.home() / ".owlpellet" / "history.db"
+
+
+def _address() -> tuple[str, int]:
+    host, _, port = os.environ.get("OWLPELLET_ADDRESS", _ADDRESS).rpartition(":")
+    return host.strip("[]"), int(port)
+
+
 def _store() -> HistoryStore:
-    return HistoryStore(Path(os.environ.get("OWLPELLET_HISTORY", HISTORY)))
+    return HistoryStore(_history())
 
 
 def list_requests(
@@ -105,15 +121,17 @@ def repeat_request(
 def send_request(raw: bytes, *, host: str, port: int, is_tls: bool) -> ReplayOutcome:
     """Send exactly these bytes, valid HTTP or not, and record the exchange."""
     target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    history = os.environ.get("OWLPELLET_HISTORY", str(HISTORY))
-    command = [os.environ.get("OWLPELLET_PROXY", _SENDER), "send", "-history", history]
+    command = [os.environ.get("OWLPELLET_PROXY", _SENDER), "send", "-history", str(_history())]
     command += ["-target", target, "-limit", f"{_ANSWER_SECONDS}s", f"-tls={str(is_tls).lower()}"]
-    if upstream := os.environ.get("STRIX_PROXY_UPSTREAM"):
+    command += ["-own-port", str(_address()[1])]
+    if upstream := os.environ.get("OWLPELLET_UPSTREAM"):
         command += ["-upstream", upstream]
     try:
         done = subprocess.run(  # noqa: S603  # nosec B603
             command, input=raw, capture_output=True, check=False, timeout=_SENDER_SECONDS
         )
+    except OSError as exc:
+        raise ProxyError(f"The sender {command[0]} cannot be started: {exc.strerror}") from exc
     except subprocess.TimeoutExpired as exc:
         raise ProxyError("The sender did not end. The request may have reached the target") from exc
     if done.returncode != 0:
@@ -176,17 +194,18 @@ def scope_rules(
         return None
 
 
-# --- calls of the host ---
+# --- calls of another program ---
 
 
 def _wait_for_proxy() -> None:
+    address = _address()
     deadline = time.monotonic() + _START_SECONDS
     while True:
         try:
-            socket.create_connection(PROXY, timeout=1).close()
+            socket.create_connection(address, timeout=1).close()
         except OSError as exc:
             if time.monotonic() > deadline:
-                raise ProxyError("The proxy in the sandbox did not start") from exc
+                raise ProxyError("The proxy did not start") from exc
             time.sleep(0.1)
         else:
             return
@@ -213,9 +232,9 @@ def _as_json(value: Any) -> Any:
 
 
 def _serve() -> None:
-    """Answer one call after the other, each a line of JSON, until the host is gone.
+    """Answer one call after the other, each a line of JSON, until the caller is gone.
 
-    The empty line before an answer tells the host that the call has begun.
+    The empty line before an answer tells the caller that the call has begun.
     """
     store: HistoryStore | None = None
     for line in sys.stdin.buffer:
@@ -247,7 +266,7 @@ def main(arguments: list[str]) -> int:
         with _store() as store:
             store.keep_indexed()
     else:
-        sys.stderr.write("usage: proxy_api.py serve | index\n")
+        sys.stderr.write("usage: python -m owlpellet serve | index\n")
         return 2
     return 0
 
@@ -262,7 +281,3 @@ __all__ = [
     "view_request",
     "view_sitemap_entry",
 ]
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

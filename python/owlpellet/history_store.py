@@ -1,11 +1,10 @@
-"""The recorded traffic of a scan in one SQLite file.
+"""The recorded traffic in one SQLite file.
 
-The proxy (containers/proxy) writes to the file while others search it. It holds
-requests with their real credentials, so it stays inside the sandbox and only its
-owner may read it. Code in the sandbox can still change it: an entry shows what
-was recorded, it does not prove what happened.
+The proxy writes to the file while others search it. It holds requests with their real
+credentials, so only its owner may read it. Programs of the same user can still change
+it: an entry shows what was recorded, it does not prove what happened.
 
-Only the standard library is used, so the module also works inside the sandbox.
+Only the standard library is used.
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ from fnmatch import translate
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self
 
-from strix.tools.proxy.backend import (
+from owlpellet.backend import (
     Exchange,
     HistoryPage,
     HistoryRow,
@@ -34,17 +33,17 @@ from strix.tools.proxy.backend import (
     RequestInfo,
     ResponseInfo,
 )
-from strix.tools.proxy.history_filter import Condition, compile_filter, register_functions
-from strix.tools.proxy.history_index import containing, index_file, keep_indexed
-from strix.tools.proxy.sitemap import RAW_LIMIT, Place, entry_details, entry_page
+from owlpellet.history_filter import Condition, compile_filter, register_functions
+from owlpellet.history_index import containing, index_file, keep_indexed
+from owlpellet.sitemap import RAW_LIMIT, Place, entry_details, entry_page
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from strix.tools.proxy.backend import SitemapDepth, SortBy, SortOrder
-    from strix.tools.proxy.history_filter import SqlValue
+    from owlpellet.backend import SitemapDepth, SortBy, SortOrder
+    from owlpellet.history_filter import SqlValue
 
 
 _BUSY_SECONDS = 10.0

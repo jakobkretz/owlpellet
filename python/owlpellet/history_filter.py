@@ -5,7 +5,7 @@
 A term is ``field``, operator, value. Terms next to each other must all match;
 ``OR``, ``-`` or ``NOT`` and parentheses do what they do in other search fields.
 ``field:*`` finds what has the field at all, and ``time>=-1h`` counts back from now.
-Only the standard library is used, so the module also works inside the sandbox.
+Only the standard library is used.
 
 A search through whole requests and responses takes a while, and ``~`` runs
 Python's ``re`` on text an attacker controls, which can take forever. Whoever
@@ -21,8 +21,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from strix.tools.proxy.backend import ProxyError
-from strix.tools.proxy.history_index import all_of, containing, one_of
+from owlpellet.backend import ProxyError
+from owlpellet.history_index import all_of, containing, one_of
 
 
 if TYPE_CHECKING:
@@ -39,7 +39,7 @@ _MAX_RAW_TERMS = 10  # each one reads every body again
 
 
 class FilterError(ProxyError):
-    """The filter cannot be read. The text tells an agent how to write it.
+    """The filter cannot be read. The text says how to write it.
 
     ``code`` and ``suggestion``, a filter that works, are for programs.
     """

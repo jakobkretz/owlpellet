@@ -1,11 +1,11 @@
 """An index beside the recorded traffic, so that a search need not read all of it.
 
-One process fills it in the background (``proxy_api.py index``), and the recording never
+One process fills it in the background (``python -m owlpellet index``), and the recording never
 waits for it. The index only narrows a search down: every hit is still compared with the
 entry itself, and what is not indexed yet is read as before. So the results are the same
 with a current index, an old one or none.
 
-Only the standard library is used, so the module also works inside the sandbox.
+Only the standard library is used.
 """
 
 from __future__ import annotations

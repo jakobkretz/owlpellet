@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from strix.tools.proxy.history_filter import compile_filter
-from strix.tools.proxy.history_index import HistoryIndex, containing, index_file
-from strix.tools.proxy.history_store import Answer, HistoryStore, Recording
+from owlpellet.history_filter import compile_filter
+from owlpellet.history_index import HistoryIndex, containing, index_file
+from owlpellet.history_store import Answer, HistoryStore, Recording
 
 
 if TYPE_CHECKING:
@@ -143,7 +143,7 @@ def test_the_index_changes_no_result(
     stores: tuple[HistoryStore, HistoryStore], newer: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Else a slow computer would leave out a total on one side only.
-    monkeypatch.setattr("strix.tools.proxy.history_store._COUNT_SECONDS", 60)
+    monkeypatch.setattr("owlpellet.history_store._COUNT_SECONDS", 60)
     indexed, plain = stores
     _record(stores, _entries(200))
     _index(indexed)

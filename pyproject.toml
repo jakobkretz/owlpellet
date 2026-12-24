@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "owlpellet"
+version = "0.1.0"
+description = "Search and repeat the HTTP traffic that the owlpellet proxy records"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Jakob Kretz" }]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/jakobkretz/owlpellet"
+
+[dependency-groups]
+dev = ["mypy", "pytest", "ruff"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/owlpellet"]
+
+[tool.hatch.build.targets.sdist]
+include = ["python", "LICENSE", "NOTICE", "README.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+packages = ["owlpellet"]
+mypy_path = "python"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["python", "."]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "N", "UP", "S", "BLE", "B", "A", "C4", "DTZ", "T10", "FA", "ISC", "ICN",
+    "INP", "PIE", "T20", "PYI", "RSE", "RET", "SIM", "TID", "TCH", "ARG", "PTH", "ERA", "PGH",
+    "PL", "TRY", "PERF", "RUF",
+]
+ignore = [
+    "S101",    # assert
+    "TRY003",  # long messages outside the exception class
+    "PLR2004", # numbers in comparisons
+    "PLR0913", # many arguments
+]
+
+[tool.ruff.lint.per-file-ignores]
+"benchmarks/*" = ["PLR0917", "S603", "S607", "T201"]
+"scripts/*" = ["INP001"]
+"tests/*" = ["N802", "ARG001"]
+
+[tool.ruff.lint.isort]
+lines-after-imports = 2

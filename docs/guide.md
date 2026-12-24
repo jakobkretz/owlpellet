@@ -1,0 +1,194 @@
+# Guide
+
+- [Running the proxy](#running-the-proxy)
+- [What is recorded](#what-is-recorded)
+- [Limits](#limits)
+- [Searching](#searching)
+- [The search index](#the-search-index)
+- [Python functions](#python-functions)
+- [Calls from another program](#calls-from-another-program)
+
+## Running the proxy
+
+```
+owlpellet -history FILE [-listen 127.0.0.1:48080] [-ca FOLDER] [-upstream HOST:PORT]
+owlpellet send -history FILE -target HOST:PORT [-tls] < REQUEST
+```
+
+- `-history` is the SQLite file. It is made when it is missing, and its folder has to be there.
+- `-ca` is the folder with `ca.crt` and `ca.key`. Both are made when they are missing. Without `-ca` it is the current folder.
+- `-upstream` is an HTTP proxy that all connections go out through.
+- `send` sends exactly the bytes of its input, valid HTTP or not, records the exchange and prints the outcome as JSON. `owlpellet send -h` lists its other options.
+
+When a target cannot be reached, the client gets status 502 and one line of text that starts with `owlpellet:` and names the reason. In the history such a request has no response.
+
+## What is recorded
+
+- Each request with its head and body, and its answer with the response head and body.
+- Requests sent again, from Python or with `owlpellet send`. They have the source `replay`.
+- Each WebSocket message as an entry of its own, with the protocol `websocket`.
+- Bodies up to 10 MiB each. A longer body is cut in the record, and the entry's `note` says so. Response bodies are stored unpacked (gzip, deflate, br and zstd), and the unpacked body is cut at 10 MiB too.
+- An entry is written when its exchange ends. A request that is still waiting, or a long stream, is not in the history until it has ended.
+- If the history cannot be written, for example because the disk is full, entries are lost and a line is written to the log (standard error).
+
+## Limits
+
+- HTTP/3 (QUIC) is not supported. The proxy takes TCP connections only.
+- The proxy does not check the certificate of a target, so targets with bad certificates work.
+- Client certificates are not passed through the proxy.
+- HTTP/2 without TLS works only inside a CONNECT tunnel. A plain request that starts with the HTTP/2 preface is refused with `400`.
+- A request whose request line says HTTP/2 is sent to a target that does not speak HTTP/2 as HTTP/1.1. Only the version word changes. The `note` says so.
+- A line that HTTP/2 cannot carry, such as a header line without a colon, is not sent over HTTP/2, and the `note` names it.
+- Headers that HTTP/2 forbids (`connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`) are sent when a request goes over HTTP/2, so a test can see what the target does with them.
+- If the target answers before it has taken the whole request or body, the `note` says how many bytes were sent.
+- A request whose body was cut in the record is not sent again, unless `modifications` holds a new `body`. A recorded WebSocket message cannot be repeated.
+- A request that gets no answer within 30 seconds ends with an error that says so.
+- owlpellet has no list of allowed targets. It sends to whatever it is asked to.
+
+## Searching
+
+`search` is a list of terms. A term is a field, an operator and a value, with no space inside the term. Terms next to each other must all match. `OR`, parentheses, and `-` or `NOT` in front of a term work as well.
+
+```
+host=shop.test status>=400 -ext=js
+(path:admin OR request:"api key") -status=404
+time>=-30m protocol=websocket
+path~^/api/v[0-9]+/
+```
+
+Put a value with spaces, parentheses or quotes into double quotes. Inside double quotes, `\"` is a quote and `\\` is a backslash.
+
+### Fields
+
+| Field      | Type   | Operators                      | Meaning                                                                                              |
+| ---------- | ------ | ------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `id`       | number | `=` `:` `!=` `>` `>=` `<` `<=` | number of the entry                                                                                  |
+| `host`     | name   | `:` `=` `!=` `~`               | host name, without the port; case does not matter                                                    |
+| `port`     | number | number operators               | port of the target                                                                                   |
+| `scheme`   | choice | `=` `:` `!=`                   | `http` or `https`                                                                                    |
+| `method`   | name   | `:` `=` `!=` `~`               | HTTP method; case does not matter                                                                    |
+| `path`     | text   | `:` `=` `!=` `~`               | path of the URL, without the query; `=` is exact and case-sensitive                                  |
+| `query`    | text   | `:` `=` `!=` `~`               | query of the URL, without the question mark; `=` is exact and case-sensitive                         |
+| `ext`      | name   | `:` `=` `!=` `~`               | file extension of the path, without the dot; case does not matter                                    |
+| `source`   | choice | `=` `:` `!=`                   | `proxy` for recorded traffic, `replay` for requests sent again                                       |
+| `protocol` | choice | `=` `:` `!=`                   | `http1`, `http2` or `websocket`                                                                      |
+| `time`     | date   | `=` `!=` `>` `>=` `<` `<=`     | when the request was sent: `-30m`, `-24h` or `-7d` (units s, m, h, d, w) back from now, or an ISO time such as `2026-01-31T14:00:00Z` |
+| `request`  | raw    | `:` `~`                        | the whole request, head and body                                                                     |
+| `status`   | number | number operators               | status code of the response                                                                          |
+| `size`     | number | number operators               | bytes of the response, head and body                                                                 |
+| `duration` | number | number operators               | milliseconds until the response began                                                                |
+| `response` | raw    | `:` `~`                        | the whole response, head and body                                                                    |
+
+### Operators
+
+- `:` contains. Case does not matter.
+- `=` is. For a number, `:` means `=`.
+- `!=` is not. A request without an answer matches `status!=200`.
+- `~` matches a Python regular expression, for example `path~^/api/v[0-9]+/`.
+- `>`, `>=`, `<` and `<=` compare numbers and times.
+- `field:*` finds the entries that have the field at all. `-status:*` finds the requests that got no answer.
+- A term without a field searches requests and responses for the text, for example `"internal server error"`.
+
+### Times
+
+- `time>=-30m` means the last 30 minutes. The units are s, m, h, d and w.
+- An ISO time without a zone is UTC.
+- A date alone, such as `time=2026-01-31`, means that whole day.
+- `=` and `!=` do not work with a time counted back from now. Use `>=` or `<=`.
+
+### Paging and Sorting
+
+- `first` gives the number of entries, 50 by default and at most 1000.
+- `end_cursor` of a page is passed as `after` to get the next page. A cursor works only with the same search and the same sort.
+- `total` counts all matches. It is `None` when counting takes more than half a second.
+- `sort_by` is one of `timestamp` (default), `host`, `method`, `path`, `status_code`, `response_time`, `response_size` or `source`. `sort_order` is `desc` (default) or `asc`.
+- `scope_id` limits the search to a named filter made with `scope_rules`.
+
+### Limits of the Search
+
+- A search has at most 4000 characters, 200 terms, 10 terms that read whole requests or responses, and 30 levels of parentheses.
+- `request:`, `response:` and a bare word read every body. In a long history, add `host=` or `time>=` to narrow the search first.
+- A filter that cannot be read gives an error that shows how to write it. For a misspelt field or a wrong operator, it also gives a filter that works.
+
+## The search index
+
+`python -m owlpellet index` runs until it is ended and fills `history-index.db` beside `history.db`. The index is optional. It holds:
+
+- a trigram index (FTS5) of the host, path, query, request and response text of each entry;
+- a table of endpoints (host, port, scheme, method, path, status, count, newest) that `list_sitemap` uses for its overview.
+
+The index only narrows a search. Every hit is compared with the entry itself, and entries that are not indexed yet are read as before. The results are the same with a current index, an old one or none. `tests/test_history_index.py` checks this.
+
+Always read, never indexed: entries over 2 MB, and entries with NUL bytes.
+
+The index does not help:
+
+- regular expressions (`~`);
+- texts under 3 characters, and texts with letters that are not ASCII;
+- negations (`-`, `NOT`, `!=`);
+- a text that more than a quarter of the entries contain. The search then reads every entry, as before.
+
+## Python functions
+
+```python
+from owlpellet import list_requests, repeat_request
+
+for row in list_requests("host=shop.test method=POST", first=20).rows:
+    outcome = repeat_request(row.request.id, {"body": '{"user_id": "2"}'})
+    print(row.request.path, outcome.ok, outcome.request_id)
+```
+
+| Function | Returns |
+| -------- | ------- |
+| `list_requests(search, *, first, after, sort_by, sort_order, scope_id)` | A page with `rows`, `total`, `has_next` and `end_cursor` |
+| `view_request(request_id)` | An exchange with `request`, `request_raw`, `response_raw` and `note` (the raw parts are `bytes`) |
+| `repeat_request(request_id, modifications)` | The outcome with `ok`, `request_id`, `error`, `elapsed_ms`, `response_raw` and `note` |
+| `send_request(raw, *, host, port, is_tls)` | The outcome of sending exactly these bytes |
+| `response_summary(raw)` | Status, headers, length and the first 8192 characters of the body |
+| `list_sitemap(parent_id, *, scope_id, depth, page)` | A dictionary with hosts, or with what lies below `parent_id` |
+| `view_sitemap_entry(entry_id)` | A dictionary with the newest requests and the names of the parameters |
+| `scope_rules(action, *, allowlist, denylist, scope_id, scope_name)` | A named filter, all of them, or `None` for a delete |
+
+A call that is refused raises `ProxyError` with the reason.
+
+The environment says where things are:
+
+| Variable | Meaning | Default |
+| -------- | ------- | ------- |
+| `OWLPELLET_HISTORY` | the history | `~/.owlpellet/history.db` |
+| `OWLPELLET_PROXY` | the program that sends | `owlpellet`, on the `PATH` |
+| `OWLPELLET_ADDRESS` | where the proxy listens | `127.0.0.1:48080` |
+| `OWLPELLET_UPSTREAM` | `host:port` of an HTTP proxy that `repeat_request` and `send_request` go out through | none |
+
+### `repeat_request`
+
+`modifications` can have `url`, `params` (query keys to add or change), `headers`, `body` and `cookies`. Each one replaces only what it names.
+
+- Everything that is not named is sent unchanged, including odd headers and encodings.
+- A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding`, for example to test for request smuggling.
+- A new host in `url` also sets `Host`, unless `headers` gives one.
+
+### `list_sitemap`
+
+- Without `parent_id` it lists the hosts, with the `id` of a host or folder what lies below it. `depth` is `DIRECT` (default) or `ALL`.
+- Ids are readable: `https://shop.test:443/api/` for a folder and `GET https://shop.test:443/api/orders` for an endpoint. A page has 30 entries.
+- Paths that only ever answered 404 or gave no answer are left out and counted in `hidden_without_content`.
+
+### `scope_rules`
+
+Named filters for `scope_id` of the other functions. They change only what is shown, never what may be sent.
+
+- `action` is `list`, `get`, `create`, `update` or `delete`.
+- Patterns use glob wildcards: `*`, `?`, `[abc]`, `[a-z]` and `[^abc]`.
+- A pattern with a slash is compared with host and path. Any other pattern is compared with the host. The denylist also compares the file name, so `*.gif` hides images.
+- An empty allowlist allows everything. The denylist always overrides the allowlist.
+
+## Calls from another program
+
+`python -m owlpellet serve` reads one JSON object per line and answers each with an empty line, when the call has begun, and a line of JSON:
+
+```
+{"id": 1, "method": "list_requests", "arguments": {"filter_": "status>=500"}, "seconds": 30}
+```
+
+The answer has the same `id` and either `result` or `error`. Bytes are written in Base64. The methods are `wait`, which waits until the proxy listens, `replay` with `raw` and `target`, and the methods of `HistoryStore`. A call that takes longer than `seconds` ends the process, because Python cannot interrupt a regular expression.

@@ -6,10 +6,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from strix.tools.proxy.backend import ProxyError
-from strix.tools.proxy.history_store import Answer, HistoryStore, Recording
-from strix.tools.proxy.sitemap import Place
-from tests.proxy_fakes import StoreBackend
+from owlpellet.backend import ProxyError
+from owlpellet.history_store import Answer, HistoryStore, Recording
+from owlpellet.sitemap import Place
+from tests.fakes import StoreBackend
 
 
 if TYPE_CHECKING:

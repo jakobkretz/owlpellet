@@ -1,10 +1,10 @@
 """Recorded HTTP messages as text, and requests changed without touching the rest.
 
-A pentest has to know what it sends, so ``modified`` replaces only what it is told to:
+A security test has to know what it sends, so ``modified`` replaces only what it is told to:
 every other line and byte stays as it was recorded. Text is decoded with
 ``surrogateescape``, which gives the same bytes back; ``printable`` is for showing it.
 
-Only the standard library is used, so the module also works inside the sandbox. It knows
+Only the standard library is used. It knows
 no secrets: a caller that has some says what to keep and what to mask.
 """
 
@@ -15,13 +15,13 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote_plus, unquote_plus, urlencode, urlsplit
 
-from strix.tools.proxy.backend import ProxyError, Target
+from owlpellet.backend import ProxyError, Target
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
-    from strix.tools.proxy.backend import RequestInfo
+    from owlpellet.backend import RequestInfo
 
 
 MODIFICATIONS = ("url", "params", "headers", "body", "cookies")
@@ -319,7 +319,7 @@ def parse_response(raw: bytes | None) -> ResponseText | None:
 def response_summary(
     raw: bytes | None, *, mask: Callable[[str], str] | None = None
 ) -> dict[str, Any] | None:
-    """A response as the tools show it, with the beginning of its body.
+    """A response to show, with the beginning of its body.
 
     ``mask`` takes secrets out of the body.
     """

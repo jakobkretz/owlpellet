@@ -1,12 +1,11 @@
 """How exact, fast and robust the recording proxy is.
 
-    python -m benchmarks.proxy_bench
+    python -m benchmarks.proxy_bench --image IMAGE
 
-Compares a direct connection, mitmproxy, which records nothing, and amberowl's own
-proxy (containers/proxy), which records everything. Everything runs in one container of
-the sandbox image without a network (the target is in there too), and no model is
-asked, so it costs nothing. Run it before and after a change to the proxy and compare
-the two tables. It needs Go to build the proxy.
+Compares a direct connection, mitmproxy, which records nothing, and owlpellet, which
+records everything. Everything runs in one container without a network; the target is in
+there too. The image needs Python 3.12, mitmproxy and openssl. Run it before and after a
+change to the proxy and compare the two tables. It needs Go to build the proxy.
 """
 
 from __future__ import annotations
@@ -400,7 +399,7 @@ def _http2_answer(proxy: int, files: tuple[str, str] | None, *options: str) -> s
 
 @contextlib.contextmanager
 def _proxy(kind: str, processes: int, folder: Path) -> Iterator[list[subprocess.Popen]]:
-    if kind == "amberowl":
+    if kind == "owlpellet":
         command = ["/built/owlpellet", "-listen", f"127.0.0.1:{PROXY}"]
         command += ["-history", str(folder / "history.db"), "-ca", str(folder)]
     else:
@@ -453,7 +452,7 @@ def _memory(process: subprocess.Popen) -> int:
 def _robustness(folder: Path, files: tuple[str, str]) -> dict[str, bool]:
     """What a hostile or endless answer and a crash do to the proxy."""
     found = {}
-    with _proxy("amberowl", 1, folder) as [process]:
+    with _proxy("owlpellet", 1, folder) as [process]:
         _get("/", PROXY)
         before = _memory(process)
         first, _ = _get("/stream", PROXY)
@@ -502,7 +501,7 @@ def _robustness(folder: Path, files: tuple[str, str]) -> dict[str, bool]:
     found |= {name: answered == "over http2" for name, answered in over_http2.items()}
     http2 = "SELECT count(*) FROM exchanges WHERE protocol = 'http2' AND status = 200"
     found["both are recorded"] = _recorded(folder, http2) == len(over_http2)
-    with _proxy("amberowl", 1, folder) as [process]:
+    with _proxy("owlpellet", 1, folder) as [process]:
         threading.Timer(1, process.kill).start()
         _load(PROXY, keep=True, seconds=2)
     with contextlib.closing(sqlite3.connect(folder / "history.db")) as history:
@@ -528,7 +527,7 @@ def _measure(name: str, kind: str, processes: int, files: tuple[str, str]) -> di
             changed_plain = _changed(proxy, None)
         result = {"name": name, "reused": reused, "new": new, "plain": plain}
         result |= {"changed": changed, "changed_plain": changed_plain}
-        if kind == "amberowl":
+        if kind == "owlpellet":
             sql = "SELECT count(*) FROM exchanges WHERE path GLOB '/p[0-9]*'"
             stored = _recorded(folder, sql)
             result["lost"] = sum(part["requests"] for part in (warm, reused, new, plain)) - stored
@@ -553,7 +552,7 @@ def _inside() -> None:
             for name, kind, processes in (
                 ("direct", "direct", 0),
                 ("mitmproxy x4", "plain", 4),
-                ("amberowl", "amberowl", 1),
+                ("owlpellet", "owlpellet", 1),
             )
         ]
         with tempfile.TemporaryDirectory() as folder:
@@ -566,7 +565,7 @@ def _build(image: str, folder: Path) -> None:
     arch = subprocess.run(asked, capture_output=True, text=True, check=True).stdout.strip()
     subprocess.run(
         ["go", "build", "-trimpath", "-o", str(folder / "owlpellet"), "."],
-        cwd=ROOT / "containers" / "proxy",
+        cwd=ROOT,
         env={**os.environ, "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": arch},
         check=True,
     )
@@ -574,23 +573,22 @@ def _build(image: str, folder: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", help="sandbox image (default: the one amberowl uses)")
+    parser.add_argument("--image", help="Linux image with Python, mitmproxy and openssl")
+    parser.add_argument("--python", default="python3", help="the Python in it that has mitmproxy")
     parser.add_argument("--json", action="store_true", help="print the raw numbers")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
     if options.inside:
         _inside()
         return
+    if not options.image:
+        parser.error("--image is needed")
     image = options.image
-    if not image:
-        from strix.runtime.sandbox_image import DEFAULT_IMAGE  # noqa: PLC0415
-
-        image = DEFAULT_IMAGE
     with tempfile.TemporaryDirectory() as built:
         _build(image, Path(built))
         command = ["docker", "run", "--rm", "--network", "none", "-w", "/bench"]
         command += ["-v", f"{ROOT}:/bench:ro", "-v", f"{built}:/built:ro"]
-        command += ["-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", "/usr/bin/python3"]
+        command += ["-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", options.python]
         command += [image, "-m", "benchmarks.proxy_bench", "--inside"]
         done = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=False)
     if done.returncode:

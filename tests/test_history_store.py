@@ -1,4 +1,4 @@
-"""The file that holds the recorded traffic of a scan."""
+"""The file that holds the recorded traffic of the proxy."""
 
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ from typing import TYPE_CHECKING, get_args
 
 import pytest
 
-from strix.tools.proxy import history_store
-from strix.tools.proxy.backend import ProxyError, SortBy
-from strix.tools.proxy.history_store import _SCHEMA, Answer, HistoryStore, Recording
+from owlpellet import history_store
+from owlpellet.backend import ProxyError, SortBy
+from owlpellet.history_store import _SCHEMA, Answer, HistoryStore, Recording
 
 
 if TYPE_CHECKING:
@@ -243,7 +243,7 @@ def test_a_new_file_can_be_opened_at_the_same_moment(tmp_path: Path) -> None:
 _WRITER = """
 import sys
 from pathlib import Path
-from strix.tools.proxy.history_store import HistoryStore
+from owlpellet.history_store import HistoryStore
 from tests.test_history_store import _entry
 with HistoryStore(Path(sys.argv[1])) as store:
     for _ in range(200):
@@ -274,7 +274,7 @@ def test_several_processes_write_while_one_reads(tmp_path: Path) -> None:
 
 
 def test_the_proxy_makes_the_same_tables() -> None:
-    recorder = Path(__file__).parent.parent / "containers" / "proxy" / "recorder.go"
+    recorder = Path(__file__).parent.parent / "recorder.go"
     assert _SCHEMA in recorder.read_text()
 
 

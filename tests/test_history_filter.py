@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from strix.tools.proxy.history_filter import FilterError, compile_filter, describe_fields
-from strix.tools.proxy.history_store import Answer, HistoryStore, Recording
+from owlpellet.history_filter import FilterError, compile_filter, describe_fields
+from owlpellet.history_store import Answer, HistoryStore, Recording
 
 
 if TYPE_CHECKING:

@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+.*_cache/
+/dist/
+/owlpellet
+*.db
+*.db-shm
+*.db-wal
+ca.crt
+ca.key
+.DS_Store

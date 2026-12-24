@@ -25,7 +25,7 @@ const (
 	busyTries  = 6        // of ten seconds each, while another process writes
 )
 
-// The same tables as in strix/tools/proxy/history_store.py; a test there compares them.
+// The same tables as in python/owlpellet/history_store.py; a test there compares them.
 const schema = `
 CREATE TABLE IF NOT EXISTS exchanges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
