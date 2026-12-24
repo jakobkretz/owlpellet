@@ -91,6 +91,9 @@ def test_an_unfinished_head_can_be_changed() -> None:
 
 def test_a_body_can_be_bytes() -> None:
     assert _sent(body=b"\x00\xff").endswith(b"Content-Length: 2\r\n\r\n\x00\xff")
+    unfinished = b"POST / HTTP/1.1\r\nContent-Length: 1\r\nHost: a"
+    framed = _sent(unfinished, body="x", headers={"Content-Length": "5"})
+    assert framed == b"POST / HTTP/1.1\r\nContent-Length: 5\r\nHost: a\r\n\r\nx"
     with pytest.raises(ProxyError, match="text or bytes, not dict"):
         _sent(body={"a": 1})
 
@@ -104,11 +107,23 @@ def test_a_body_can_be_bytes() -> None:
         ("/p?id=1&b=2", {"id": ["3", "4"]}, "/p?id=3&id=4&b=2"),
         ("/p?id=1&b=2", {"id": []}, "/p?b=2"),
         ("/p?", {}, "/p?"),
+        ("/a#f", {"y": "2"}, "/a?y=2#f"),
+        ("/a?x=1#f", {"x": "2", "y": "3"}, "/a?x=2&y=3#f"),
     ],
 )
 def test_parameters_of_odd_addresses(path: str, params: dict[str, Any], changed: str) -> None:
     raw = f"GET {path} HTTP/1.1\r\n\r\n".encode()
     assert _sent(raw, params=params) == f"GET {changed} HTTP/1.1\r\n\r\n".encode()
+
+
+@pytest.mark.parametrize("path", ["http://shop.test/a", "/a#f", "/a"])
+def test_a_secret_in_the_url_leaves_the_rest_of_the_address(path: str) -> None:
+    raw = f"GET {path} HTTP/1.1\r\n\r\n".encode()
+    draft = modified(_INFO, raw, {"params": {"q": "NAME"}})
+    filled = draft.filled(draft.url.replace("NAME", "secret"), draft.request.headers, "")
+    assert filled.request.path == draft.request.path.replace("NAME", "secret")
+    elsewhere = draft.filled("https://other.test/b?c#d", draft.request.headers, "")
+    assert elsewhere.request.path == "/b?c"
 
 
 def test_the_fragment_of_a_new_url_is_not_sent() -> None:

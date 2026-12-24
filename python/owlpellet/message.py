@@ -181,7 +181,10 @@ class Draft:
             named = any(name.lower() == "host" for name in request.headers)
             if named and _netloc(url) != _netloc(self.url):
                 request = request.with_headers({"Host": _netloc(url)})
-            request = replace(request, path=_path(url))
+            # A recorded path need not be one that a URL can have, like http://shop.test/a.
+            start = self.url.removesuffix(request.path)
+            as_sent = start != self.url and url.startswith(start)
+            request = replace(request, path=url[len(start) :] if as_sent else _path(url))
         return Draft(url, request, self.given)
 
 
@@ -250,7 +253,9 @@ def _with_body(request: RequestText, body: str, *, keep: Iterable[str]) -> Reque
     # may read it as two. Framing that was asked for is part of the test and stays.
     request = replace(request.without_headers(_FRAMING_HEADERS - set(keep)), body=body)
     if body and not request.blank:  # the head had no end, but a body needs one
-        request = replace(request.with_headers({}), blank=request.line_end)
+        lines = [line if line.endswith("\n") else line + request.line_end for line in request.lines]
+        first_end = request.first_end or request.line_end
+        request = replace(request, lines=tuple(lines), first_end=first_end, blank=request.line_end)
     if body and not _FRAMING_HEADERS & set(keep):
         request = request.with_headers({"Content-Length": str(len(_encoded(body)))})
     return request
@@ -286,7 +291,10 @@ def _with_params(url: str, changes: dict[str, Any], placeholders: re.Pattern[str
 
     A list of values gives the parameter once for each.
     """
-    address, _, query = url.partition("?")
+    address, mark, query = url.partition("?")
+    # A recorded address can hold a fragment. It stays, behind the parameters.
+    before, sharp, fragment = (query if mark else address).partition("#")
+    address, query = (address, before) if mark else (before, "")
     left = dict(changes)
     parts: list[str] = []
     for part in query.split("&") if query else []:
@@ -302,7 +310,7 @@ def _with_params(url: str, changes: dict[str, Any], placeholders: re.Pattern[str
         for value in changes.values():
             for placeholder in placeholders.finditer(str(value)):
                 query = query.replace(quote_plus(placeholder.group(0)), placeholder.group(0))
-    return f"{address}?{query}" if query else address
+    return (f"{address}?{query}" if query else address) + sharp + fragment
 
 
 def _with_cookies(header: str, changes: dict[str, Any]) -> str:
