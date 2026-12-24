@@ -1,8 +1,6 @@
 module github.com/jakobkretz/owlpellet
 
-go 1.27.4
-
-toolchain go1.27.5
+go 1.27.5
 
 // For the tests. What "go install" builds goes by the same lines in main.go.
 godebug (

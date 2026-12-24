@@ -26,7 +26,7 @@ go install github.com/jakobkretz/owlpellet@latest
 pip install "git+https://github.com/jakobkretz/owlpellet.git"
 ```
 
-The proxy needs Go 1.27.4 or newer to build, the package Python 3.12 or newer. Very old TLS servers are reached with the `openssl` program, if there is one.
+The proxy needs Go 1.27.5 or newer to build, the package Python 3.12 or newer. Very old TLS servers are reached with the `openssl` program, if there is one.
 
 ## Use
 
