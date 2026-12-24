@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -191,10 +192,23 @@ def _found(store: HistoryStore, filter_: str) -> list[str]:
         ("time!=2026-01-01T00:02:00Z", ["1", "3", "4", "5"]),
         ("time=2026-01-01", ["1", "2", "3", "4", "5"]),
         ("time=2025-12-31", []),
+        ("time<=2026-01-01", ["1", "2", "3", "4", "5"]),
+        ("time>2026-01-01", []),
+        ("time>2025-12-31", ["1", "2", "3", "4", "5"]),
+        ("time<2026-01-01", []),
+        ("time>2026-01-01T00:04:00Z", ["5"]),
     ],
 )
 def test_existence_and_equal_times(store: HistoryStore, filter_: str, found: list[str]) -> None:
     assert _found(store, filter_) == found
+
+
+def test_an_ipv6_host_can_have_brackets(tmp_path: Path) -> None:
+    with HistoryStore(tmp_path / "history.db") as store:
+        for host in ("::1", "shop.test"):
+            store.record(replace(_entry(1, "GET", "x/", 200), host=host))
+        for text in ("host=[::1]", "host:[::1]", 'host="[::1]"', "host=::1", "host!=shop.test"):
+            assert _found(store, text) == ["1"]
 
 
 def test_times_can_count_back_from_now(

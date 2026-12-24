@@ -22,7 +22,7 @@ _RELATED = 30
 _MAX_PARAMETERS = 100
 _MAX_FIELDS = 1000
 _ID = re.compile(
-    r"(?:(?P<method>\S+) )?(?P<scheme>https?)://(?P<address>[^/]+)(?P<path>/.*)?", re.S
+    r"(?:(?P<method>\S+) )?(?P<scheme>https?)://(?P<address>[^/*]+)(?P<path>/.*|\*)?", re.S
 )
 
 # host, port, is_tls, method, path, number of requests, newest id, statuses
@@ -203,9 +203,10 @@ def _pairs(text: str) -> list[tuple[str, str]]:
 
 
 def _body_names(head: bytes, content: bytes) -> list[str]:
-    if b"x-www-form-urlencoded" in head:
+    kind = b" ".join(re.findall(rb"^content-type[ \t]*:(.*)", head, re.M))
+    if b"x-www-form-urlencoded" in kind:
         return [name for name, _ in _pairs(content.decode("utf-8", "replace"))]
-    if b"json" in head:
+    if b"json" in kind:
         try:
             value = json.loads(content)
         except (ValueError, RecursionError):

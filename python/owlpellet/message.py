@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 MODIFICATIONS = ("url", "params", "headers", "body", "cookies")
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
-_HEAD_END = re.compile(r"\r?\n\r?\n")
+_HEAD_END = re.compile(r"\n(\r?\n)")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _RESPONSE_BODY_MAX_CHARS = 8192
 
@@ -57,8 +57,10 @@ class RequestText:
     path: str  # with the query
     version: str  # what follows the path, with the space before it
     lines: tuple[str, ...]  # of the headers, each with its line ending
-    line_end: str
+    line_end: str  # for new lines
     body: str
+    first_end: str = "\r\n"  # of the first line
+    blank: str = "\r\n"  # the empty line after the head, or nothing when the head has no end
 
     @property
     def headers(self) -> dict[str, str]:
@@ -74,8 +76,9 @@ class RequestText:
         return _unchunked(self.body) if "chunked" in encoding.lower() else self.body
 
     def encode(self) -> bytes:
-        head = f"{self.method} {self.path}{self.version}"
-        return _encoded(head + self.line_end + "".join(self.lines) + self.line_end + self.body)
+        rest = self.path + self.version
+        first = f"{self.method} {rest}" if rest else self.method
+        return _encoded(first + self.first_end + "".join(self.lines) + self.blank + self.body)
 
     def with_headers(self, changes: dict[str, str]) -> RequestText:
         """Each header in ``changes`` once, in its old place if it was there already."""
@@ -89,8 +92,10 @@ class RequestText:
                 lines.append(line)
             elif key in left:
                 lines.append(self._line(*left.pop(key)))
+        if left and lines and not lines[-1].endswith("\n"):
+            lines[-1] += self.line_end
         lines += [self._line(name, value) for name, value in left.values()]
-        return replace(self, lines=tuple(lines))
+        return replace(self, lines=tuple(lines), first_end=self.first_end or self.line_end)
 
     def without_headers(self, names: Iterable[str]) -> RequestText:
         gone = {name.lower() for name in names}
@@ -122,22 +127,21 @@ def _unchunked(body: str) -> str:
 def parse_request(raw: bytes) -> RequestText:
     text = _decoded(raw)
     end = _HEAD_END.search(text)
-    head, body = (text[: end.start()], text[end.end() :]) if end else (text, "")
+    head, blank, body = (text[: end.start(1)], end[1], text[end.end() :]) if end else (text, "", "")
     lines = re.findall(r"[^\n]*\n|[^\n]+$", head)
     if not lines:
         raise ProxyError("The recorded request is empty")
-    line_end = "\r\n" if end is None or end[0].startswith("\r") else "\n"
-    first = lines[0].rstrip("\r\n")
+    first = re.sub(r"\r?\n$", "", lines[0])
+    first_end = lines[0][len(first) :]
+    line_end = first_end or "\r\n"
     method, _, rest = first.partition(" ")
+    if not rest:
+        method = first
     path, space, version = rest.rpartition(" ")
     if not space or not version.startswith("HTTP/"):
         path, version = rest, ""
-    headers = lines[1:]
-    if headers and not headers[-1].endswith("\n"):
-        headers[-1] += line_end
-    return RequestText(
-        method, path, f" {version}" if version else "", tuple(headers), line_end, body
-    )
+    version = f" {version}" if version else ""
+    return RequestText(method, path, version, tuple(lines[1:]), line_end, body, first_end, blank)
 
 
 def origin(info: RequestInfo | Target) -> str:
@@ -202,21 +206,24 @@ def modified(
     if "url" in modifications:
         url = str(modifications["url"])
         _target(url)
-    if "params" in modifications:
-        url = _with_params(url, modifications["params"], placeholders)
+    if url != recorded_url:
+        url = url.partition("#")[0]  # not sent, unlike one that was recorded
+        request = replace(request, path=_path(url))
+    if params := modifications.get("params"):
+        url = _with_params(url, params, placeholders)
+        request = replace(request, path=_with_params(request.path, params, placeholders))
     headers = {str(k): str(v) for k, v in dict(modifications.get("headers") or {}).items()}
     given = {name.lower() for name in headers}
-    if url != recorded_url:
-        request = replace(request, path=_path(url))
-        if _netloc(url) != _netloc(recorded_url) and "host" not in given:
-            headers = {"Host": _netloc(url), **headers}
+    if _netloc(url) != _netloc(recorded_url) and "host" not in given:
+        headers = {"Host": _netloc(url), **headers}
     if "cookies" in modifications:
-        old = next((v for k, v in request.headers.items() if k.lower() == "cookie"), "")
+        sent = filter(None, map(_header, request.lines))
+        old = "; ".join(value for name, value in sent if name.lower() == "cookie")
         old = next((v for k, v in headers.items() if k.lower() == "cookie"), old)
         headers = {k: v for k, v in headers.items() if k.lower() != "cookie"}
         headers["Cookie"] = _with_cookies(old, modifications["cookies"])
     if "body" in modifications:
-        request = _with_body(request, str(modifications["body"]), keep=given)
+        request = _with_body(request, _body_text(modifications["body"]), keep=given)
     return Draft(url, request.with_headers(headers) if headers else request, frozenset(given))
 
 
@@ -230,10 +237,20 @@ def built(method: str, url: str, headers: dict[str, str], body: str) -> Draft:
     return Draft(url, _with_body(request, body, keep=()))
 
 
+def _body_text(body: object) -> str:
+    if isinstance(body, bytes):
+        return _decoded(body)
+    if isinstance(body, str | int | float):
+        return str(body)
+    raise ProxyError(f"The new body has to be text or bytes, not {type(body).__name__}")
+
+
 def _with_body(request: RequestText, body: str, *, keep: Iterable[str]) -> RequestText:
     # The old framing describes the old body: with both kinds in one request, the target
     # may read it as two. Framing that was asked for is part of the test and stays.
     request = replace(request.without_headers(_FRAMING_HEADERS - set(keep)), body=body)
+    if body and not request.blank:  # the head had no end, but a body needs one
+        request = replace(request.with_headers({}), blank=request.line_end)
     if body and not _FRAMING_HEADERS & set(keep):
         request = request.with_headers({"Content-Length": str(len(_encoded(body)))})
     return request
@@ -265,8 +282,11 @@ def _path(url: str) -> str:
 
 
 def _with_params(url: str, changes: dict[str, Any], placeholders: re.Pattern[str] | None) -> str:
-    """Set the changed parameters in place; every other one stays as it was written."""
-    address, _, query = url.partition("#")[0].partition("?")
+    """Set the changed parameters in place; every other one stays as it was written.
+
+    A list of values gives the parameter once for each.
+    """
+    address, _, query = url.partition("?")
     left = dict(changes)
     parts: list[str] = []
     for part in query.split("&") if query else []:
@@ -274,8 +294,8 @@ def _with_params(url: str, changes: dict[str, Any], placeholders: re.Pattern[str
         if name not in changes:
             parts.append(part)
         elif name in left:
-            parts.append(urlencode({name: left.pop(name)}))
-    query = "&".join([*parts, *([urlencode(left)] if left else [])])
+            parts += filter(None, [urlencode({name: left.pop(name)}, doseq=True)])
+    query = "&".join([*parts, *filter(None, [urlencode(left, doseq=True)])])
     # A placeholder has to survive the encoding: it is filled in, and its value encoded,
     # right before the request is sent.
     if placeholders:

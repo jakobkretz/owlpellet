@@ -365,6 +365,8 @@ def _text_term(_name: str, field: _Field, operator: str, value: str) -> Conditio
                 f"Invalid regular expression {value[:200]}: {exc}", code="invalid_value"
             ) from exc
         return Condition(f"has_match({field.column}, ?)", (value,))
+    if field.column == "host":
+        value = value.strip("[]") or value  # an IPv6 address is stored without its brackets
     # An equal host has an index of its own in the history.
     indexed = field.column in _INDEXED and (operator, field.column) != ("=", "host")
     words = containing(value) if indexed else ""
@@ -394,9 +396,12 @@ def _date_term(name: str, field: _Field, operator: str, value: str, now: float) 
                 code="invalid_value",
             ) from exc
         moment = (when if when.tzinfo else when.replace(tzinfo=UTC)).timestamp()
+    is_day = back is None and len(value) <= len("2026-01-31")
     if operator == "=":  # the whole day, or the whole second: nobody writes fractions
-        end = moment + (86400 if len(value) <= len("2026-01-31") else 1)
+        end = moment + (86400 if is_day else 1)
         return Condition(f"({field.column} >= ? AND {field.column} < ?)", (moment, end))
+    if is_day and operator in {"<=", ">"}:  # the day itself belongs to the one, not the other
+        operator, moment = {"<=": "<", ">": ">="}[operator], moment + 86400
     return Condition(f"{field.column} {operator} ?", (moment,))
 
 

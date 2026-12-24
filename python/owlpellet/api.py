@@ -22,6 +22,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -50,6 +51,21 @@ _SENDER = "owlpellet"
 _ANSWER_SECONDS = 30
 _SENDER_SECONDS = 150  # connecting and TLS have limits of their own
 _START_SECONDS = 40.0
+_CALLS = frozenset(
+    {
+        "create_scope",
+        "delete_scope",
+        "existing_ids",
+        "get_exchange",
+        "get_scope",
+        "list_raw_requests",
+        "list_requests",
+        "list_scopes",
+        "sitemap",
+        "sitemap_entry",
+        "update_scope",
+    }
+)  # of HistoryStore, for another program
 
 
 def _history() -> Path:
@@ -62,8 +78,16 @@ def _address() -> tuple[str, int]:
     return host.strip("[]"), int(port)
 
 
-def _store() -> HistoryStore:
-    return HistoryStore(_history())
+def _store(*, new: bool = False) -> HistoryStore:
+    path = _history()
+    if not new and not path.exists():
+        raise ProxyError(
+            f"There is no history at {path}. The proxy makes it; OWLPELLET_HISTORY says where it is"
+        )
+    try:
+        return HistoryStore(path)
+    except (OSError, sqlite3.Error) as exc:
+        raise ProxyError(f"The history {path} cannot be opened: {exc}") from exc
 
 
 def list_requests(
@@ -216,6 +240,8 @@ def _call(store: HistoryStore, method: str, arguments: dict[str, Any]) -> Any:
         target = Target(**arguments["target"])
         raw = base64.b64decode(arguments["raw"])
         return send_request(raw, host=target.host, port=target.port, is_tls=target.is_tls)
+    if method not in _CALLS:
+        raise ProxyError(f"There is no call {method}")
     return getattr(store, method)(**arguments)
 
 
@@ -253,6 +279,8 @@ def _serve() -> None:
                 answer["result"] = _call(store, asked["method"], asked["arguments"])
         except ProxyError as exc:
             answer["error"] = str(exc)
+        except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+            answer["error"] = f"{asked['method']} failed: {type(exc).__name__}: {exc}"
         text = json.dumps(answer, default=_as_json)
         signal.alarm(0)
         sys.stdout.write(f"{text}\n")
@@ -263,7 +291,12 @@ def main(arguments: list[str]) -> int:
     if arguments == ["serve"]:
         _serve()
     elif arguments == ["index"]:
-        with _store() as store:
+        try:
+            store = _store(new=True)
+        except ProxyError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
+        with store:
             store.keep_indexed()
     else:
         sys.stderr.write("usage: python -m owlpellet serve | index\n")

@@ -94,7 +94,7 @@ Put a value with spaces, parentheses or quotes into double quotes. Inside double
 
 - `time>=-30m` means the last 30 minutes. The units are s, m, h, d and w.
 - An ISO time without a zone is UTC.
-- A date alone, such as `time=2026-01-31`, means that whole day.
+- A date alone, such as `time=2026-01-31`, means that whole day. `time<=2026-01-31` includes it, `time>2026-01-31` begins after it.
 - `=` and `!=` do not work with a time counted back from now. Use `>=` or `<=`.
 
 ### Paging and Sorting
@@ -165,7 +165,9 @@ The environment says where things are:
 
 `modifications` can have `url`, `params` (query keys to add or change), `headers`, `body` and `cookies`. Each one replaces only what it names.
 
-- Everything that is not named is sent unchanged, including odd headers and encodings.
+- Everything that is not named is sent unchanged, including odd headers, line endings and encodings.
+- A list as a value in `params` gives the parameter once for each entry. `body` is text or `bytes`.
+- Changed `cookies` go into one `Cookie` header, also when the recorded request had several.
 - A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding`, for example to test for request smuggling.
 - A new host in `url` also sets `Host`, unless `headers` gives one.
 
