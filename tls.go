@@ -3,12 +3,15 @@ package main
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -38,8 +41,20 @@ func (p *proxy) secure(target *net.TCPConn, address string, hello *tls.ClientHel
 	if err != nil {
 		return nil, "", fmt.Errorf("TLS with the target failed: %v; %w", problem, err)
 	}
-	p.old.Store(address, true)
+	if !interrupted(problem) {
+		p.old.Store(address, true)
+	}
 	return conn, protocol, nil
+}
+
+// interrupted says that a handshake failed for a reason that may be gone the next time.
+func interrupted(problem error) bool {
+	for _, passing := range []error{io.EOF, io.ErrUnexpectedEOF, os.ErrDeadlineExceeded, syscall.ECONNRESET, syscall.EPIPE} {
+		if errors.Is(problem, passing) {
+			return true
+		}
+	}
+	return false
 }
 
 // child is a TLS connection that another process holds.

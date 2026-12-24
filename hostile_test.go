@@ -113,6 +113,20 @@ func TestAHugeMessageDoesNotHideTheNext(t *testing.T) {
 	}
 }
 
+func TestAMessageTooLargeToUnpackDoesNotEndTheRecording(t *testing.T) {
+	reader := func(s *session) observer { return newWebSocket(s, &exchange{status: 101}) }
+	large := message(0xc2, false, make([]byte, packedLimit+1<<20))
+	turns := []string{""}
+	for len(large) > 0 { // in pieces, as they come from the network
+		n := min(len(large), 32<<10)
+		turns, large = append(turns, string(large[:n]), ""), large[n:]
+	}
+	found := recorded(t, reader, append(turns, string(message(0x81, false, []byte("password=hunter2"))))...)
+	if len(found) != 2 || string(found[1].answer.data) != "password=hunter2" || !found[0].answer.cut {
+		t.Errorf("%d entries, the last with %v", len(found), found[len(found)-1].notes)
+	}
+}
+
 func TestATargetMaySpeakFirst(t *testing.T) {
 	address := raw(t, func(c *net.TCPConn) {
 		fmt.Fprint(c, "SSH-2.0-server\r\n")

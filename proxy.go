@@ -171,7 +171,7 @@ func (p *proxy) serve(c *net.TCPConn) {
 				return
 			}
 		}
-		if !to.send(out) || !p.passBody(client, to, out, whole) {
+		if !p.passOn(client, to, out) || !p.passBody(client, to, out, whole) {
 			return
 		}
 	}
@@ -291,16 +291,19 @@ func (p *proxy) plain(client *net.TCPConn, host string, port int) (*plainTarget,
 		return nil, err
 	}
 	to := &plainTarget{conn: &patient{halfCloser: conn, linger: p.linger}, s: p.out.session(host, port, false), gone: make(chan struct{})}
-	go func() {
-		defer close(to.gone)
-		written, err := p.pass(to.s, false, client, to.conn)
-		if to.end(err == nil, leaver(written)) {
-			// The target ended it, not the change to another host.
-			_ = client.CloseWrite()
-			_ = client.SetReadDeadline(time.Now().Add(p.linger))
-		}
-	}()
+	go p.answers(to, client)
 	return to, nil
+}
+
+// answers passes on what the target sends, until it ends.
+func (p *proxy) answers(to *plainTarget, client *net.TCPConn) {
+	defer close(to.gone)
+	written, err := p.pass(to.s, false, client, to.conn)
+	if to.end(err == nil, leaver(written)) {
+		// The target ended it, not the change to another host.
+		_ = client.CloseWrite()
+		_ = client.SetReadDeadline(time.Now().Add(p.linger))
+	}
 }
 
 func (t *plainTarget) send(b []byte) bool {
@@ -308,6 +311,22 @@ func (t *plainTarget) send(b []byte) bool {
 	_, err := t.conn.Write(b)
 	return err == nil
 }
+
+// passOn sends bytes to the target. One that takes no more of them may have answered before it
+// stopped, so the rest of its answer still goes to the client.
+func (p *proxy) passOn(client peeked, to *plainTarget, b []byte) bool {
+	if to.send(b) {
+		return true
+	}
+	to.conn.limit()
+	go discard(client)
+	<-to.gone
+	return false
+}
+
+// discard takes what nobody wants any more, until the connection closes: a client that
+// cannot get rid of its request may not read the answer.
+func discard(from io.Reader) { _, _ = io.Copy(io.Discard, from) }
 
 // end reports whether this call was the one that ended it.
 func (t *plainTarget) end(targetEnded bool, reason string) bool {
@@ -361,10 +380,13 @@ func (p *proxy) passBody(client peeked, to *plainTarget, head []byte, whole bool
 	for !body.done {
 		ready, err := buffered(client)
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				p.halfClosed(to)
+			}
 			return false
 		}
 		n := body.take(ready, func([]byte) {})
-		if !to.send(ready[:n]) {
+		if !p.passOn(client, to, ready[:n]) {
 			return false
 		}
 		if _, err := client.r.Discard(n); err != nil {
@@ -398,7 +420,7 @@ func (p *proxy) passRest(client peeked, to *plainTarget) bool {
 		if to.s.hasAnswered() && asksForAddress(ready) {
 			return true
 		}
-		if !to.send(ready) {
+		if !p.passOn(client, to, ready) {
 			return false
 		}
 		if _, err := client.r.Discard(len(ready)); err != nil {
@@ -574,16 +596,22 @@ func (p *proxy) relay(s *session, clientSide, targetSide halfCloser) {
 		defer close(over)
 		written, err := p.pass(s, false, client, target)
 		s.end(err == nil, leaver(written))
-		if err != nil || client.CloseWrite() != nil {
+		// Closing at once would throw away what the client has not read yet.
+		if !written || client.CloseWrite() != nil {
 			client.Close()
 			return
 		}
 		client.limit()
 	}()
 	written, err := p.pass(s, true, target, client)
-	if err == nil && written && target.CloseWrite() == nil {
+	switch {
+	case !written:
+		// The target takes no more, but it may have answered before it stopped.
 		target.limit()
-	} else {
+		go discard(client)
+	case err == nil && target.CloseWrite() == nil:
+		target.limit()
+	default:
 		s.end(false, noteClientLeft)
 		target.Close()
 	}

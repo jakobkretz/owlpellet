@@ -389,6 +389,52 @@ func TestRefusedBodyDoesNotSwallowTheNextRequest(t *testing.T) {
 	}
 }
 
+func TestABodyAfterAnEarlySuccessBelongsToItsRequest(t *testing.T) {
+	const head = "POST /1 HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+	const answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+	address := raw(t, func(c *net.TCPConn) {
+		read(t, c, len(head))
+		fmt.Fprint(c, answer)
+		read(t, c, len("hello"))
+	})
+	r := start(t)
+	c := r.tunnel(address)
+	fmt.Fprint(c, head)
+	read(t, c, len(answer))
+	fmt.Fprint(c, "hello")
+	if e := r.entries(1)[0]; e.status != 200 || string(e.request) != head+"hello" {
+		t.Errorf("%+v", e)
+	}
+}
+
+func TestOneBrokenHandshakeDoesNotMakeATargetOld(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "ok") }))
+	defer target.Close()
+	var tries atomic.Int32
+	address := raw(t, func(c *net.TCPConn) {
+		if tries.Add(1) == 1 {
+			_ = c.SetLinger(0) // a reset, as from a busy server
+			return
+		}
+		to, err := net.Dial("tcp", target.Listener.Addr().String())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer to.Close()
+		go func() { _, _ = io.Copy(to, c) }()
+		_, _ = io.Copy(c, to)
+	})
+	var used *proxy
+	r := startWith(t, func(p *proxy) { used = p })
+	if response, err := client(r, nil).Get("https://" + address + "/"); err == nil {
+		response.Body.Close()
+	}
+	if _, old := used.old.Load(address); old {
+		t.Error("the target counts as one that only OpenSSL can talk to")
+	}
+}
+
 func TestLargeAndEndlessBodiesAreCut(t *testing.T) {
 	address := raw(t, func(c *net.TCPConn) {
 		read(t, c, len("GET / HTTP/1.1\r\n\r\n"))

@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -169,4 +171,77 @@ func TestAnEmptyLineAfterAnAnswer(t *testing.T) {
 	if len(found) != 2 || found[1].status != 200 || len(found[1].notes) > 0 {
 		t.Errorf("%+v", found)
 	}
+}
+
+// refusing is a target that takes nothing, but whose answer still comes, piece by piece.
+type refusing struct {
+	answer io.Reader
+	closed atomic.Bool
+}
+
+func (c *refusing) Read(b []byte) (int, error) {
+	time.Sleep(time.Millisecond)
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.answer.Read(b[:min(len(b), 100)])
+}
+func (c *refusing) Write([]byte) (int, error)       { return 0, syscall.EPIPE }
+func (c *refusing) Close() error                    { c.closed.Store(true); return nil }
+func (c *refusing) CloseWrite() error               { return nil }
+func (c *refusing) SetReadDeadline(time.Time) error { return nil }
+
+func TestAnAnswerArrivesWholeWhenTheTargetStopsReading(t *testing.T) {
+	answer := "HTTP/1.1 413 Too large\r\nContent-Length: 5000\r\n\r\n" + strings.Repeat("x", 5000)
+	const request = "POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\n"
+	r := start(t)
+	p := newProxy(nil, r.out, 0)
+	for _, plain := range []bool{false, true} {
+		sides := make(chan *net.TCPConn, 1)
+		c, err := net.Dial("tcp", raw(t, func(c *net.TCPConn) { sides <- c; time.Sleep(5 * time.Second) }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprint(c, request)
+		side := peeked{<-sides, nil}
+		side.r = bufio.NewReader(side.TCPConn)
+		target, s := &refusing{answer: strings.NewReader(answer)}, r.out.session("h", 1, false)
+		go func() {
+			if !plain {
+				p.relay(s, side, target)
+				return
+			}
+			to := &plainTarget{conn: &patient{halfCloser: target, linger: p.linger}, s: s, gone: make(chan struct{})}
+			go p.answers(to, side.TCPConn)
+			if p.passOn(side, to, []byte(request)) {
+				t.Error("the request counts as sent")
+			}
+		}()
+		if got := read(t, c, len(answer)); got != answer {
+			t.Errorf("plain %v: %.80q", plain, got)
+		}
+		c.Close()
+	}
+	for _, e := range r.entries(2) {
+		if string(e.answer) != answer {
+			t.Errorf("recorded %d bytes, %q", len(e.answer), e.note)
+		}
+	}
+}
+
+func TestAClientThatStopsWithinABodyGetsItsAnswer(t *testing.T) {
+	address := raw(t, func(c *net.TCPConn) {
+		_, _ = io.Copy(io.Discard, c)
+		fmt.Fprint(c, "HTTP/1.1 400 Bad\r\nContent-Length: 3\r\n\r\nbad")
+	})
+	r := start(t)
+	for _, rest := range []string{"Content-Length: 100\r\n\r\nabc", "Transfer-Encoding: chunked\r\n\r\nzz\r\nabc", "Transfer-Encoding: chunked\r\n\r\n5\r\nab"} {
+		c := r.dial()
+		fmt.Fprintf(c, "POST http://%s/ HTTP/1.1\r\n%s", address, rest)
+		_ = c.CloseWrite()
+		if got, err := io.ReadAll(c); !strings.HasSuffix(string(got), "\r\n\r\nbad") || err != nil {
+			t.Errorf("%q: %q %v", rest, got, err)
+		}
+	}
+	r.entries(3)
 }

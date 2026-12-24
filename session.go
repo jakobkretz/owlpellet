@@ -17,7 +17,7 @@ type kept struct {
 }
 
 func (k *kept) add(p []byte) {
-	room := bodyLimit - len(k.data)
+	room := max(0, bodyLimit-len(k.data)) // a packed message may already hold more
 	if len(p) > room {
 		p, k.cut = p[:room], true
 	}
@@ -325,8 +325,9 @@ func (h *http1) answerEnded(now time.Time) {
 	e.answerDone, e.answerEnd = true, now
 	e.trailer = h.answerBody.trailer
 	h.remove(e)
-	if e == h.sending && e.expects && len(e.request.data) == 0 {
-		// Refused before the body was sent: what comes next is a new request.
+	if e == h.sending && e.expects && e.status >= 300 && len(e.request.data) == 0 {
+		// Refused before the body was sent: what comes next is a new request. After a
+		// success, clients still send the body.
 		h.requestEnded(e.answerStart)
 		return
 	}
