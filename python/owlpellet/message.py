@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
 MODIFICATIONS = ("method", "url", "params", "headers", "body", "cookies")
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
+# Without a length, some servers answer these with 411 even when there is no body.
+_LENGTH_EXPECTED = frozenset({"POST", "PUT", "PATCH"})
 _HEAD_END = re.compile(r"\n(\r?\n)")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _RESPONSE_BODY_MAX_CHARS = 8192
@@ -286,7 +288,8 @@ def _with_body(request: RequestText, body: str, *, keep: Iterable[str]) -> Reque
         lines = [line if line.endswith("\n") else line + request.line_end for line in request.lines]
         first_end = request.first_end or request.line_end
         request = replace(request, lines=tuple(lines), first_end=first_end, blank=request.line_end)
-    if body and not _FRAMING_HEADERS & set(keep):
+    measured = body or request.method.upper() in _LENGTH_EXPECTED
+    if measured and not _FRAMING_HEADERS & set(keep):
         request = request.with_headers({"Content-Length": str(len(_encoded(body)))})
     return request
 

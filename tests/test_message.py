@@ -157,11 +157,31 @@ def test_a_new_body_gets_a_length_unless_the_framing_is_the_test(
     assert head.lower().count(b"content-length") == framing.lower().count(b"content-length")
 
 
+@pytest.mark.parametrize(
+    ("changes", "length"),
+    [
+        ({}, b"Content-Length: 0"),
+        ({"method": "patch"}, b"Content-Length: 0"),
+        ({"method": "GET"}, None),
+        ({"method": "DELETE"}, None),
+        ({"headers": {"Content-Length": None}}, None),
+        ({"headers": {"Content-Length": "7"}}, b"Content-Length: 7"),
+    ],
+)
+def test_an_emptied_body_has_a_length_where_servers_expect_one(
+    changes: dict[str, Any], length: bytes | None
+) -> None:
+    head, _, body = _sent(body="", **changes).partition(b"\r\n\r\n")
+    assert body == b""
+    sent = [line for line in head.split(b"\r\n") if b"ength" in line]
+    assert sent == ([length] if length else [])
+
+
 def test_a_new_body_replaces_the_framing_of_chunks() -> None:
     raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
     assert parse_request(raw).content == "abc"
     assert _sent(raw, body="xy") == b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nxy"
-    assert _sent(raw, body="") == b"POST / HTTP/1.1\r\n\r\n"
+    assert _sent(raw, body="") == b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
 
 
 def test_the_length_counts_bytes() -> None:

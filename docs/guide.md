@@ -192,7 +192,7 @@ The environment says where things are:
 - Another `method` leaves the body and its headers as they are. To turn a POST into a GET without a body, use `{"method": "GET", "body": ""}`.
 - A list as a value in `params` gives the parameter once for each entry. `body` is text or `bytes`.
 - Changed `cookies` go into one `Cookie` header, also when the recorded request had several.
-- A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding` or removes `Content-Length`, for example to test for request smuggling.
+- A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding` or removes `Content-Length`, for example to test for request smuggling. An empty body gets `Content-Length: 0` with POST, PUT and PATCH, because some servers answer 411 without it, and no length with other methods.
 - A new host in `url` also sets `Host`, unless `headers` gives or removes it.
 
 ### `list_sitemap`
