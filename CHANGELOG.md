@@ -1,0 +1,13 @@
+# Changelog
+
+Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
+
+## Unreleased
+
+First version, split out of [amberowl](https://github.com/jakobkretz/amberowl).
+
+- Records HTTP/1.1, HTTP/2, gRPC and WebSocket, with and without TLS, and passes every byte on as it came.
+- Search language, search index, sitemap and exact repeats from Python.
+- The history and the certificate authority are in `~/.owlpellet` unless `-history` and `-ca` say otherwise.
+- About half as many again new HTTPS connections per second as in amberowl: Go starts TLS with X25519 instead of P-384, clients can resume, and less memory is cleaned up.
+- `owlpellet -version`, and a warning when other computers can reach the proxy.

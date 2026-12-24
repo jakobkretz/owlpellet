@@ -16,7 +16,7 @@ owlpellet was written for [amberowl](https://github.com/jakobkretz/amberowl), an
 
 ## Install
 
-It has two parts: the proxy, one Go program without further dependencies, and a Python package for searching and repeating, which needs only the standard library. It runs on Linux and macOS.
+It has two parts: the proxy, one Go program, and a Python package for searching and repeating, which needs only the standard library. It runs on Linux and macOS.
 
 ```bash
 go install github.com/jakobkretz/owlpellet@latest
@@ -26,19 +26,17 @@ go install github.com/jakobkretz/owlpellet@latest
 pip install "git+https://github.com/jakobkretz/owlpellet.git"
 ```
 
-The proxy needs Go 1.26 or newer to build, the package Python 3.12 or newer.
+The proxy needs Go 1.27.4 or newer to build, the package Python 3.12 or newer. Very old TLS servers are reached with the `openssl` program, if there is one.
 
 ## Use
 
 Start the proxy:
 
 ```bash
-mkdir -p -m 700 ~/.owlpellet
+owlpellet
 ```
 
-```bash
-owlpellet -history ~/.owlpellet/history.db -ca ~/.owlpellet
-```
+It listens on `127.0.0.1:48080`. The history and the certificate authority go into `~/.owlpellet`.
 
 Send something through it:
 
@@ -59,11 +57,11 @@ outcome = repeat_request(number, {"params": {"id": "2"}})
 print(outcome.ok, outcome.response_raw)
 ```
 
-The [guide](docs/guide.md) has the whole search language, all functions and the limits.
+The [guide](docs/guide.md) has the whole search language, all functions, the limits, and [what to use for tests that do not fit](docs/guide.md#what-it-cannot-test).
 
 ## The certificate authority
 
-To read TLS, the proxy signs certificates with its own authority, `ca.crt` and `ca.key` in the `-ca` folder. They are made at the first start. Whoever has `ca.key` can read the traffic of every client that trusts `ca.crt`. Trust it only in the browser profile or program you test with, not in the whole system, and never share the key.
+To read TLS, the proxy signs certificates with its own authority, `ca.crt` and `ca.key` in `~/.owlpellet`, or in the `-ca` folder. They are made at the first start. Whoever has `ca.key` can read the traffic of every client that trusts `ca.crt`. Trust it only in the browser profile or program you test with, not in the whole system, and never share the key.
 
 ## Development
 
@@ -77,7 +75,7 @@ uv run pytest
 
 `python -m benchmarks.proxy_bench --image IMAGE` compares owlpellet with a direct connection and with mitmproxy. It needs Docker and an image that has Python, mitmproxy and openssl.
 
-Report a security problem privately, through "Report a vulnerability" on the Security page of the repository.
+What changed is in the [changelog](CHANGELOG.md). Report a security problem as [SECURITY.md](SECURITY.md) says.
 
 ## Licence
 

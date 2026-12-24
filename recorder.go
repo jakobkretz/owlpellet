@@ -308,10 +308,7 @@ func (e finished) row() []any {
 		if len(e.trailer) > 0 && bytes.HasSuffix(head, []byte("\r\n")) {
 			head = append(append(bytes.Clone(head[:len(head)-2]), e.trailer...), "\r\n"...)
 		}
-		raw := append(bytes.Clone(head), body...)
-		if raw == nil {
-			raw = []byte{}
-		}
+		raw := append(append(make([]byte, 0, len(head)+len(body)), head...), body...)
 		status, answered, length, answer = e.status, seconds(e.answerEnd), len(raw), raw
 		if !e.requestEnd.IsZero() {
 			roundtrip = max(0, e.answerStart.Sub(e.requestEnd).Milliseconds())
@@ -321,7 +318,7 @@ func (e finished) row() []any {
 	if len(notes) > 0 {
 		problem = text(strings.Join(notes, "; "))
 	}
-	request := append(append([]byte{}, e.head...), e.request.data...)
+	request := append(append(make([]byte, 0, len(e.head)+len(e.request.data)), e.head...), e.request.data...)
 	return []any{
 		seconds(e.created), "proxy", e.protocol, text(strings.Trim(e.host, "[]")), e.port, e.isTLS,
 		text(e.method), path, text(query), extension(path), problem,

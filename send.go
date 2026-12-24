@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -47,7 +48,7 @@ type outcome struct {
 // bytes, records the exchange and prints the outcome as JSON.
 func sendCommand(args []string) error {
 	flags := flag.NewFlagSet("send", flag.ExitOnError)
-	history := flags.String("history", "", "SQLite file for the recorded traffic")
+	history := flags.String("history", "", "SQLite file for the recorded traffic (default ~/.owlpellet/history.db)")
 	target := flags.String("target", "", "host:port to send to")
 	isTLS := flags.Bool("tls", false, "speak TLS with the target")
 	own := flags.Int("own-port", 48080, "port of the proxy, which is no target")
@@ -55,8 +56,11 @@ func sendCommand(args []string) error {
 	limit := flags.Duration("limit", 30*time.Second, "how long to wait for the answer")
 	_ = flags.Parse(args)
 	host, port, err := splitAddress(*target, 0)
-	if err != nil || port == 0 || *history == "" {
-		return errors.Join(errors.New("send needs -history FILE and -target HOST:PORT"), err)
+	if err != nil || port == 0 {
+		return errors.Join(errors.New("send needs -target HOST:PORT"), err)
+	}
+	if *history == "" {
+		*history = filepath.Join(privateFolder(), "history.db")
 	}
 	request, err := io.ReadAll(os.Stdin)
 	if err != nil {
