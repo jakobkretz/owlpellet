@@ -305,6 +305,50 @@ def test_another_program_is_answered(
     assert "Try: status=1" in ask(serve, "list_requests", filter_="statuss=1")["error"]
 
 
+def test_a_wrong_call_does_not_end_the_service(
+    proxy: Running, shop: int, serve: subprocess.Popen[bytes]
+) -> None:
+    assert "no call __init__" in ask(serve, "__init__", path="/tmp/x")["error"]  # noqa: S108
+    assert "no call record" in ask(serve, "record")["error"]
+    assert "sort_by is one of" in ask(serve, "list_requests", sort_by="status")["error"]
+    assert "TypeError" in ask(serve, "list_requests", wrong=1)["error"]
+    assert "KeyError" in ask(serve, "replay")["error"]
+    assert ask(serve, "list_requests")["result"]["total"] == 0
+
+
+def test_every_call_is_answered(proxy: Running, shop: int, serve: subprocess.Popen[bytes]) -> None:
+    _browse(proxy, shop, "/a/b?c=1")
+    _recorded(1)
+    assert ask(serve, "existing_ids", request_ids=["1", "9"])["result"] == ["1"]
+    assert ask(serve, "list_raw_requests", filter_="", first=5)["result"][0]["id"] == "1"
+    host = ask(serve, "sitemap", scope_id=None, parent_id=None, depth="DIRECT", page=1)
+    assert host["result"]["total_count"] == 1
+    entry = ask(serve, "sitemap_entry", entry_id=f"GET http://127.0.0.1:{shop}/a/b")["result"]
+    assert entry["entry"]["parameters"]["query"] == ["c"]
+    made = ask(serve, "create_scope", name="a", allowlist=["*"], denylist=[])["result"]
+    number = {"scope_id": made["id"]}
+    ask(serve, "update_scope", **number, name="b", allowlist=[], denylist=[])
+    assert ask(serve, "get_scope", **number)["result"]["name"] == "b"
+    assert len(ask(serve, "list_scopes")["result"]) == 1
+    assert ask(serve, "delete_scope", **number) == {"id": 7, "result": None}
+
+
+def test_a_missing_history_is_named_and_not_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("OWLPELLET_HISTORY", str(tmp_path / "typo.db"))
+    with pytest.raises(owlpellet.ProxyError, match=r"no history at .*typo\.db"):
+        owlpellet.list_requests()
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setenv("OWLPELLET_HISTORY", str(tmp_path / "missing" / "history.db"))
+    assert api.main(["index"]) == 1
+    assert "cannot be opened" in capsys.readouterr().err
+    (tmp_path / "other.db").write_text("this is no database, but long enough to look like one")
+    monkeypatch.setenv("OWLPELLET_HISTORY", str(tmp_path / "other.db"))
+    with pytest.raises(owlpellet.ProxyError, match="cannot be opened"):
+        owlpellet.list_requests()
+
+
 def test_a_search_that_hangs_is_ended(
     proxy: Running, shop: int, serve: subprocess.Popen[bytes]
 ) -> None:

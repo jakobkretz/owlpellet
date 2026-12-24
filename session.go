@@ -17,7 +17,7 @@ type kept struct {
 }
 
 func (k *kept) add(p []byte) {
-	room := bodyLimit - len(k.data)
+	room := max(0, bodyLimit-len(k.data)) // a packed message may already hold more
 	if len(p) > room {
 		p, k.cut = p[:room], true
 	}
@@ -32,6 +32,7 @@ type exchange struct {
 	head                []byte // of the request
 	request             kept   // its body, exactly as sent
 	requestDone         bool
+	broken              bool // the client stopped sending within it
 	expects             bool // the client waits for "100 Continue" before it sends the body
 
 	answerStart, answerEnd time.Time
@@ -126,6 +127,16 @@ func (s *session) guarded(read func(time.Time)) {
 		}
 	}()
 	read(time.Now())
+}
+
+// clientStopped is called when the client sends nothing more but still waits for answers.
+func (s *session) clientStopped() {
+	s.guarded(func(time.Time) {
+		if h, ok := s.reader.(*http1); ok && h.sending != nil && !h.sending.broken {
+			h.sending.broken = true
+			h.sending.notes = append(h.sending.notes, "the client stopped sending within the request")
+		}
+	})
 }
 
 func (s *session) finish(e *exchange) { s.out.finished <- finished{s.host, s.port, s.isTLS, e} }
@@ -325,8 +336,9 @@ func (h *http1) answerEnded(now time.Time) {
 	e.answerDone, e.answerEnd = true, now
 	e.trailer = h.answerBody.trailer
 	h.remove(e)
-	if e == h.sending && e.expects && len(e.request.data) == 0 {
-		// Refused before the body was sent: what comes next is a new request.
+	if e == h.sending && e.expects && e.status >= 300 && len(e.request.data) == 0 {
+		// Refused before the body was sent: what comes next is a new request. After a
+		// success, clients still send the body.
 		h.requestEnded(e.answerStart)
 		return
 	}
@@ -396,14 +408,16 @@ func (h *http1) closed(targetEnded bool, reason string, now time.Time) {
 				e.answerHead, e.status = h.partHead, statusOf(h.partHead)
 			}
 		}
-		if !complete || !e.requestDone {
+		if !complete || !e.requestDone && !e.broken {
 			e.notes = append(e.notes, reason)
 		}
 		h.s.finish(e)
 	}
 	h.waiting = nil
 	if e := h.sending; e != nil && e.answerDone { // answered before the request was complete
-		e.notes = append(e.notes, reason)
+		if !e.broken {
+			e.notes = append(e.notes, reason)
+		}
 		h.s.finish(e)
 	}
 }

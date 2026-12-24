@@ -81,6 +81,7 @@ def test_an_id_can_be_written_by_hand(traffic: StoreBackend, store: HistoryStore
         "GET http://t:80//a/../b;c?",
         "https://t:443/a%2fb/",
         "PURGE http://t:1/",
+        "OPTIONS https://t:443*",
     ],
 )
 def test_an_id_is_read_as_it_was_written(entry_id: str) -> None:
@@ -141,6 +142,16 @@ def test_an_endpoint_names_its_inputs(
     assert entry["parameters"] == {"query": ["q", "empty"], "body": names}
     assert entry["related_requests"]["total_count"] == 1
     assert entry["related_requests"]["requests"][0]["query"] == "q=1&empty"
+
+
+def test_only_the_content_type_says_what_a_body_is(
+    traffic: StoreBackend, store: HistoryStore
+) -> None:
+    form = '--x\r\nContent-Disposition: form-data; name="f"'
+    kind = "Accept: application/json\r\nContent-Type: multipart/form-data; boundary=x"
+    traffic.add(f"POST /form HTTP/1.1\r\n{kind}\r\n\r\n{form}")
+    entry = store.sitemap_entry("POST https://shop.test/form")["entry"]
+    assert entry["parameters"]["body"] == ["f"]
 
 
 @pytest.mark.parametrize(

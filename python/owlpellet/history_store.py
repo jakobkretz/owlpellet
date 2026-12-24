@@ -251,6 +251,8 @@ class HistoryStore:
         sort_order: SortOrder = "desc",
         scope_id: str | None = None,
     ) -> HistoryPage:
+        if sort_by not in _SORT_KEYS:
+            raise ProxyError(f"sort_by is one of: {', '.join(_SORT_KEYS)}")
         condition = compile_filter(filter_ or "")
         where, values, few = self._narrowed(condition)
         if scope_id:
