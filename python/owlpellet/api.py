@@ -102,7 +102,12 @@ def list_requests(
     """Recorded requests that match ``search``, for example ``host=shop.test status>=400``.
 
     Each of ``.rows`` has ``.request`` (id, host, port, method, path, query, is_tls,
-    created_at) and ``.response`` (status_code, length, roundtrip_ms) or None.
+    created_at) and ``.response`` (status_code, length, roundtrip_ms) or None. ``.total``
+    counts all matches, or is None when that takes too long. While ``.has_next`` is true,
+    ``.end_cursor`` is the ``after`` of the next page. ``first`` is at most 1000.
+
+    ``sort_by`` is timestamp, host, method, path, status_code, response_time, response_size
+    or source, ``sort_order`` is desc or asc. ``scope_id`` names a filter of ``scope_rules``.
     """
     with _store() as store:
         return store.list_requests(
@@ -116,7 +121,10 @@ def list_requests(
 
 
 def view_request(request_id: str | int) -> Exchange:
-    """The exchange with ``.request_raw`` and ``.response_raw`` as bytes."""
+    """The exchange with ``.request_raw`` and ``.response_raw`` as bytes.
+
+    ``.request`` is as in ``list_requests``. ``.note`` says what went wrong or is missing.
+    """
     with _store() as store:
         found = store.get_exchange(str(request_id))
     if found is None:
@@ -127,11 +135,14 @@ def view_request(request_id: str | int) -> Exchange:
 def repeat_request(
     request_id: str | int, modifications: dict[str, Any] | None = None
 ) -> ReplayOutcome:
-    """Send a recorded request again, changed by ``method``, ``url``, ``params``,
-    ``headers``, ``body`` or ``cookies``. Everything else stays byte for byte the same.
-    ``None`` as the value of a parameter, header or cookie removes it.
+    """Send a recorded request again, changed only where ``modifications`` says so, for
+    example ``{"method": "PUT", "headers": {"Authorization": None}}``.
 
-    ``.response_raw`` holds the answer, ``.request_id`` the id of the new exchange.
+    Everything else stays byte for byte the same.
+
+    ``.ok`` is False when no answer came, ``.error`` says why. ``.response_raw`` holds the
+    answer as bytes, ``.request_id`` the id of the new exchange, ``.elapsed_ms`` the time
+    and ``.note`` what else happened on the connection.
     """
     recorded = view_request(request_id)
     if problem := recorded.why_not_repeatable(new_body="body" in (modifications or {})):
@@ -144,7 +155,11 @@ def repeat_request(
 
 
 def send_request(raw: bytes, *, host: str, port: int, is_tls: bool) -> ReplayOutcome:
-    """Send exactly these bytes, valid HTTP or not, and record the exchange."""
+    """Send exactly these bytes, valid HTTP or not, and record the exchange.
+
+    A first line that ends in ``HTTP/2`` is sent as HTTP/2. The outcome is as in
+    ``repeat_request``.
+    """
     target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     command = [os.environ.get("OWLPELLET_PROXY", _SENDER), "send", "-history", str(_history())]
     command += ["-target", target, "-limit", f"{_ANSWER_SECONDS}s", f"-tls={str(is_tls).lower()}"]
@@ -181,7 +196,10 @@ def list_sitemap(
     depth: SitemapDepth = "DIRECT",
     page: int = 1,
 ) -> dict[str, Any]:
-    """The hosts, or what lies below ``parent_id``; ``depth="ALL"`` lists every endpoint."""
+    """The hosts, or what lies below ``parent_id``; ``depth="ALL"`` lists every endpoint.
+
+    A dictionary. Each of its ``entries`` has an ``id`` that can be the next ``parent_id``.
+    """
     with _store() as store:
         return store.sitemap(scope_id=scope_id, parent_id=parent_id, depth=depth, page=page)
 
@@ -200,7 +218,11 @@ def scope_rules(
     scope_id: str | None = None,
     scope_name: str | None = None,
 ) -> HistoryScope | list[HistoryScope] | None:
-    """Named filters for the recorded traffic, for ``scope_id`` of the other functions."""
+    """Named filters for the recorded traffic, for ``scope_id`` of the other functions.
+
+    ``action`` is get, list, create, update or delete. The lists hold host patterns such as
+    ``*.shop.test``. A filter only narrows what is listed, it does not stop a request.
+    """
     if action in {"get", "update", "delete"} and not scope_id:
         raise ProxyError(f"scope_id is required for {action}")
     if action in {"create", "update"} and not scope_name:
@@ -300,7 +322,7 @@ def main(arguments: list[str]) -> int:
         with store:
             store.keep_indexed()
     else:
-        sys.stderr.write("usage: python -m owlpellet serve | index\n")
+        sys.stderr.write("usage: python -m owlpellet serve | index | help\n")
         return 2
     return 0
 
