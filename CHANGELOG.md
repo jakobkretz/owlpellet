@@ -2,7 +2,7 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
-## Unreleased
+## 0.1.0 - 2026-12-24
 
 First version, split out of [amberowl](https://github.com/jakobkretz/amberowl).
 
