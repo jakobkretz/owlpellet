@@ -44,6 +44,13 @@ func TestAnUnaskedChangeOfProtocolHidesNothing(t *testing.T) {
 	}
 }
 
+func TestAChangeToHTTP2IsNoAnswer(t *testing.T) {
+	found := recorded(t, nil, "GET / HTTP/1.1\r\nUpgrade: h2c\r\n\r\n", "HTTP/1.1 101 X\r\nUpgrade: h2c\r\n\r\n")
+	if len(found) != 1 || !found[0].answerStart.IsZero() {
+		t.Errorf("%+v", found)
+	}
+}
+
 func TestAnAnswerThatBeginsTooEarlyBelongsToTheNextRequest(t *testing.T) {
 	const ok = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n"
 	found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", ok+"1HTTP/1.1 201 ", "GET /2 HTTP/1.1\r\n\r\n", "X\r\nContent-Length: 1\r\n\r\n2", "GET /3 HTTP/1.1\r\n\r\n", ok+"3")

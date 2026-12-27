@@ -31,6 +31,7 @@ When a target cannot be reached, the client gets status 502 and one line of text
 ## What is recorded
 
 - Each request with its head and body, and its answer with the response head and body.
+- An HTTP/2 request is written like HTTP/1, with its `:authority` as the first `host` line. If the client also sent a `host` field with another value, both lines are there, and a repeat sends both.
 - Requests sent again, from Python or with `owlpellet send`. They have the source `replay`.
 - Each WebSocket message as an entry of its own, with the protocol `websocket`.
 - Bodies up to 10 MiB each. A longer body is cut in the record, and the entry's `note` says so. Response bodies are stored unpacked (gzip, deflate, br and zstd), and the unpacked body is cut at 10 MiB too.

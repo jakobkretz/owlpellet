@@ -321,7 +321,8 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 		status := statusOf(head)
 		if status >= 100 && status < 200 && status != 101 {
 			e.expects = e.expects && status != 100
-			h.answering = nil // the real answer still comes
+			// The real answer still comes. Without one, the request got no answer.
+			e.answerStart, h.answering = time.Time{}, nil
 			continue
 		}
 		e.status, e.answerHead = status, head
@@ -384,6 +385,7 @@ func (h *http1) switched(e *exchange, rest []byte, now time.Time) {
 	case both("h2c"):
 		// The answer to this request comes as the first stream of HTTP/2.
 		e.answerDone, e.status, e.answerHead, e.encoding = false, 0, nil, ""
+		e.answerStart = time.Time{}
 		next := newHTTP2(h.s)
 		next.client.skip = len(preface)
 		next.streams[1] = e
