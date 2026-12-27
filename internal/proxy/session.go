@@ -63,6 +63,7 @@ type observer interface {
 // session records one connection to a target. It only reads: whatever happens here,
 // the bytes pass unchanged.
 type session struct {
+	agent string // the name of the client, or nothing
 	host  string
 	port  int
 	isTLS bool
@@ -145,7 +146,9 @@ func (s *session) clientStopped() {
 	})
 }
 
-func (s *session) finish(e *exchange) { s.out.finished <- finished{s.host, s.port, s.isTLS, e} }
+func (s *session) finish(e *exchange) {
+	s.out.finished <- finished{s.host, s.port, s.isTLS, e, origin{agent: s.agent}}
+}
 
 // sealed is a connection that could not be opened. Only that it was there is recorded.
 type sealed struct {

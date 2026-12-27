@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,6 +136,7 @@ func (p *proxy) address(target net.Conn, host string, port int) string {
 func (p *proxy) serve(c *net.TCPConn) {
 	client := peeked{c, bufio.NewReaderSize(c, 4<<10)}
 	var to *plainTarget
+	agent := ""
 	defer func() {
 		if to != nil {
 			to.close(noteClientLeft)
@@ -151,22 +154,25 @@ func (p *proxy) serve(c *net.TCPConn) {
 			}
 			return
 		}
+		if len(values(head, "proxy-authorization")) > 0 { // need not be said again on a connection
+			agent = agentOf(head)
+		}
 		method, target := requestLine(head)
 		if strings.EqualFold(method, "CONNECT") {
 			to = p.leave(to)
-			p.connect(client, target, head)
+			p.connect(client, agent, target, withoutProxyHeaders(head))
 			return
 		}
-		host, port, out, err := origin(head)
+		host, port, out, err := addressed(head)
 		if err != nil {
 			to = p.leave(to)
 			refuse(c, "400 Bad Request", err.Error())
 			return
 		}
-		if to == nil || to.s.host != host || to.s.port != port {
+		if to == nil || to.s.host != host || to.s.port != port || to.s.agent != agent {
 			to = p.leave(to)
-			if to, err = p.plain(c, host, port); err != nil {
-				p.failed(host, port, false, out, err)
+			if to, err = p.plain(c, agent, host, port); err != nil {
+				p.failed(agent, host, port, false, out, err)
 				refuse(c, "502 Bad Gateway", err.Error())
 				return
 			}
@@ -214,9 +220,9 @@ func readHead(client peeked) (head []byte, whole bool, err error) {
 	}
 }
 
-// origin turns "GET http://host/path" into "GET /path", as the client would have sent it
-// without a proxy. Nothing else in the head changes, except that Proxy-Connection goes.
-func origin(head []byte) (host string, port int, out []byte, err error) {
+// addressed turns "GET http://host/path" into "GET /path", as the client would have sent it
+// without a proxy. Nothing else in the head changes, except that what is for the proxy goes.
+func addressed(head []byte) (host string, port int, out []byte, err error) {
 	const scheme = "http://"
 	bad := errors.New("this is a proxy: a request needs an address like http://host/path")
 	space := bytes.IndexByte(head, ' ')
@@ -237,13 +243,43 @@ func origin(head []byte) (host string, port int, out []byte, err error) {
 	if rest[end] != '/' {
 		out = append(out, '/')
 	}
-	rest = rest[end:]
-	for i, line := range bytes.SplitAfter(rest, []byte("\n")) {
-		if i == 0 || !bytes.HasPrefix(bytes.ToLower(line), []byte("proxy-connection:")) {
+	return host, port, append(out, withoutProxyHeaders(rest[end:])...), nil
+}
+
+// agentName is short and has no spaces: it is shown to other agents, and must not be a way
+// to tell them something.
+var agentName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// agentOf is the user name from the address of the proxy, as in http://name:x@127.0.0.1:48080.
+// Any password will do: the name says who sends, it does not prove it.
+func agentOf(head []byte) string {
+	for _, value := range values(head, "proxy-authorization") {
+		scheme, encoded, _ := strings.Cut(value, " ")
+		plain, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+		if name, _, _ := strings.Cut(string(plain), ":"); err == nil && strings.EqualFold(scheme, "basic") && agentName.MatchString(name) {
+			return name
+		}
+	}
+	return ""
+}
+
+// withoutProxyHeaders leaves out the headers a client means for this proxy. The credentials
+// among them must reach neither the target nor the history.
+func withoutProxyHeaders(head []byte) []byte {
+	out := make([]byte, 0, len(head))
+	dropped := false
+	for i, line := range bytes.SplitAfter(head, []byte("\n")) {
+		// A line that starts with a space belongs to the header before it.
+		follows := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+		if i == 0 || !follows {
+			name := bytes.ToLower(line)
+			dropped = i > 0 && (bytes.HasPrefix(name, []byte("proxy-connection:")) || bytes.HasPrefix(name, []byte("proxy-authorization:")))
+		}
+		if !dropped {
 			out = append(out, line...)
 		}
 	}
-	return host, port, out, nil
+	return out
 }
 
 func splitAddress(address string, port int) (string, int, error) {
@@ -268,8 +304,8 @@ func refuse(c net.Conn, status, problem string) {
 }
 
 // failed records a request that did not reach its target.
-func (p *proxy) failed(host string, port int, isTLS bool, request []byte, problem error) {
-	s := p.out.session(host, port, isTLS)
+func (p *proxy) failed(agent, host string, port int, isTLS bool, request []byte, problem error) {
+	s := p.out.session(agent, host, port, isTLS)
 	if len(request) > 0 {
 		s.see(true, request)
 	}
@@ -285,12 +321,12 @@ type plainTarget struct {
 	gone  chan struct{} // closed when nothing more goes to the client
 }
 
-func (p *proxy) plain(client *net.TCPConn, host string, port int) (*plainTarget, error) {
+func (p *proxy) plain(client *net.TCPConn, agent, host string, port int) (*plainTarget, error) {
 	conn, err := p.dial(host, port)
 	if err != nil {
 		return nil, err
 	}
-	to := &plainTarget{conn: &patient{halfCloser: conn, linger: p.linger}, s: p.out.session(host, port, false), gone: make(chan struct{})}
+	to := &plainTarget{conn: &patient{halfCloser: conn, linger: p.linger}, s: p.out.session(agent, host, port, false), gone: make(chan struct{})}
 	go p.answers(to, client)
 	return to, nil
 }
@@ -447,7 +483,7 @@ func (p *proxy) halfClosed(to *plainTarget) {
 
 // --- tunnels ---
 
-func (p *proxy) connect(client peeked, address string, head []byte) {
+func (p *proxy) connect(client peeked, agent, address string, head []byte) {
 	host, port, err := splitAddress(address, 443)
 	if err != nil {
 		refuse(client, "400 Bad Request", err.Error())
@@ -455,7 +491,7 @@ func (p *proxy) connect(client peeked, address string, head []byte) {
 	}
 	target, err := p.dial(host, port)
 	if err != nil {
-		p.failed(host, port, false, head, err)
+		p.failed(agent, host, port, false, head, err)
 		refuse(client, "502 Bad Gateway", err.Error())
 		return
 	}
@@ -467,10 +503,10 @@ func (p *proxy) connect(client peeked, address string, head []byte) {
 	if tls, err := speaksTLS(client, early); err != nil {
 		return
 	} else if !tls {
-		p.relay(p.out.session(host, port, false), client, early)
+		p.relay(p.out.session(agent, host, port, false), client, early)
 		return
 	}
-	p.intercept(client, target, host, port, head)
+	p.intercept(client, target, agent, host, port, head)
 }
 
 // speaksTLS looks at the first byte of the client. Where the target speaks first, as with
@@ -497,7 +533,7 @@ func speaksTLS(client, target peeked) (bool, error) {
 // intercept speaks TLS with both sides. The target chooses the protocol first, so the
 // client gets exactly what it would have got without the proxy. When the proxy cannot
 // open the connection it passes it on unread: it must not be what keeps a target away.
-func (p *proxy) intercept(client peeked, target *net.TCPConn, host string, port int, head []byte) {
+func (p *proxy) intercept(client peeked, target *net.TCPConn, agent, host string, port int, head []byte) {
 	first := &opening{peeked: client}
 	var toTarget halfCloser
 	problem := errors.New("the client's TLS cannot be read")
@@ -521,10 +557,10 @@ func (p *proxy) intercept(client peeked, target *net.TCPConn, host string, port 
 		defer toTarget.Close()
 	}
 	if err != nil && !first.answered {
-		p.passUnread(first, host, port, head, problem)
+		p.passUnread(first, agent, host, port, head, problem)
 		return
 	}
-	s := p.out.session(host, port, true)
+	s := p.out.session(agent, host, port, true)
 	if err != nil {
 		s.end(false, "TLS with the client failed: "+err.Error())
 		return
@@ -567,9 +603,9 @@ func (o *opening) Write(b []byte) (int, error) {
 }
 
 // passUnread connects the client with the target itself.
-func (p *proxy) passUnread(client *opening, host string, port int, head []byte, problem error) {
+func (p *proxy) passUnread(client *opening, agent, host string, port int, head []byte, problem error) {
 	said := client.said
-	s := p.out.session(host, port, true)
+	s := p.out.session(agent, host, port, true)
 	s.mu.Lock()
 	s.reader = &sealed{s, &exchange{
 		protocol: "http1", method: "CONNECT", created: time.Now(), head: head,

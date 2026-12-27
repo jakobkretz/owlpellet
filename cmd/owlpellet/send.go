@@ -22,6 +22,8 @@ func send(args []string) error {
 	own := flags.Int("own-port", 48080, "port of the proxy, which is no target")
 	upstream := flags.String("upstream", "", "host:port of an HTTP proxy that is the way out")
 	limit := flags.Duration("limit", 30*time.Second, "how long to wait for the answer")
+	agent := flags.String("agent", "", "name of who sends it, for the history")
+	repeats := flags.Int64("repeats", 0, "id of the entry it was made from, for the history")
 	_ = flags.Parse(args)
 	if *target == "" {
 		return errors.New("send needs -target HOST:PORT")
@@ -35,6 +37,7 @@ func send(args []string) error {
 	}
 	outcome, err := proxy.Send(request, proxy.SendOptions{
 		History: *history, Target: *target, TLS: *isTLS, OwnPort: *own, Upstream: *upstream, Limit: *limit,
+		Agent: *agent, Repeats: *repeats,
 	})
 	if err != nil {
 		return err

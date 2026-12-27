@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote_plus, unquote_plus, urlencode, urlsplit
 
 from owlpellet.backend import ProxyError, Target
+from owlpellet.json_body import with_values, without_values
 
 
 if TYPE_CHECKING:
@@ -34,6 +35,10 @@ MODIFICATIONS = {
     "headers": "headers to set, by name. None removes the header",
     "body": "the whole new body. Content-Length is measured, unless headers names Content-Length "
     'or sets Transfer-Encoding. "" sends no body',
+    "json": 'values to set in a JSON body, by path: {"user.id": 2, "items.0.price": 1}. Lists '
+    "count from 0, the next free number adds an entry. None sets null. The rest of the body "
+    "stays byte for byte. A path that starts with / is a JSON pointer, for keys with a dot",
+    "json_remove": 'a list of paths to remove from a JSON body: ["user.role"]',
     "cookies": "cookies to set, by name. The others stay, None removes the cookie",
 }
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
@@ -258,8 +263,7 @@ def modified(
             removed.discard("cookie")
         else:
             removed.add("cookie")
-    if "body" in modifications:
-        request = _with_body(request, _body_text(modifications["body"]), keep=given)
+    request = _with_new_body(request, modifications, keep=given)
     if removed:
         request = request.without_headers(removed)
     return Draft(url, request.with_headers(headers) if headers else request, frozenset(given))
@@ -288,6 +292,27 @@ def _body_text(body: object) -> str:
     if isinstance(body, str | int | float):
         return str(body)
     raise ProxyError(f"The new body has to be text or bytes, not {type(body).__name__}")
+
+
+def _with_new_body(
+    request: RequestText, modifications: dict[str, Any], *, keep: Iterable[str]
+) -> RequestText:
+    if "body" in modifications:
+        request = _with_body(request, _body_text(modifications["body"]), keep=keep)
+    if "json" in modifications or "json_remove" in modifications:
+        body = _with_json(request.content, modifications)
+        if body != request.content:
+            request = _with_body(request, body, keep=keep)
+    return request
+
+
+def _with_json(body: str, modifications: dict[str, Any]) -> str:
+    changes, paths = modifications.get("json") or {}, modifications.get("json_remove") or []
+    if not isinstance(changes, dict):
+        raise ProxyError('json has to hold paths and values, for example {"user.id": 2}')
+    if not isinstance(paths, list | tuple):
+        raise ProxyError('json_remove has to be a list of paths, for example ["user.role"]')
+    return without_values(with_values(body, changes), paths)
 
 
 def _with_body(request: RequestText, body: str, *, keep: Iterable[str]) -> RequestText:

@@ -32,7 +32,7 @@ func sentTo(t *testing.T, address string, isTLS bool, request string, limit time
 		t.Fatal(err)
 	}
 	exchanges, left, elapsed := p.send(host, port, isTLS, []byte(request), limit)
-	found, err := keep(db, exchanges, left)
+	found, err := keep(db, exchanges, left, origin{})
 	if err != nil {
 		t.Fatal(err)
 	}

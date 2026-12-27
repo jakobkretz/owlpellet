@@ -23,7 +23,7 @@ _DOCS = Path(__file__).parents[1] / "docs"
 _INFO = RequestInfo(
     "1", "shop.test", 443, "POST", "/a", "id=1", is_tls=True, created_at=datetime.now(UTC)
 )
-_RAW = b"POST /a?id=1 HTTP/1.1\r\nHost: shop.test\r\nA: 1\r\nCookie: a=1\r\n\r\nx"
+_RAW = b'POST /a?id=1 HTTP/1.1\r\nHost: shop.test\r\nA: 1\r\nCookie: a=1\r\n\r\n{"b":1}'
 # One change for each modification. A new one needs an entry here and a text in the code.
 _CHANGES: dict[str, Any] = {
     "method": "PUT",
@@ -31,6 +31,8 @@ _CHANGES: dict[str, Any] = {
     "params": {"id": None},
     "headers": {"A": None},
     "body": "y",
+    "json": {"b": 2},
+    "json_remove": ["b"],
     "cookies": {"a": None},
 }
 

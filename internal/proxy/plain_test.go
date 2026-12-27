@@ -205,7 +205,7 @@ func TestAnAnswerArrivesWholeWhenTheTargetStopsReading(t *testing.T) {
 		fmt.Fprint(c, request)
 		side := peeked{<-sides, nil}
 		side.r = bufio.NewReader(side.TCPConn)
-		target, s := &refusing{answer: strings.NewReader(answer)}, r.out.session("h", 1, false)
+		target, s := &refusing{answer: strings.NewReader(answer)}, r.out.session("", "h", 1, false)
 		go func() {
 			if !plain {
 				p.relay(s, side, target)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/tls"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -48,6 +49,8 @@ type SendOptions struct {
 	OwnPort  int           // port of the proxy, which is no target
 	Upstream string        // host:port of an HTTP proxy that is the way out, or nothing
 	Limit    time.Duration // how long to wait for the answer
+	Agent    string        // who sends it, or nothing
+	Repeats  int64         // the entry of the history it was made from, or 0
 }
 
 // Send sends exactly these bytes and records the exchange.
@@ -59,6 +62,9 @@ func Send(request []byte, options SendOptions) (Outcome, error) {
 	if len(request) == 0 {
 		return Outcome{}, errors.New("there is no request to send")
 	}
+	if options.Agent != "" && !agentName.MatchString(options.Agent) {
+		return Outcome{}, fmt.Errorf("nothing was sent, %q is no name for an agent: it has up to 64 letters, digits, dots, - and _", options.Agent)
+	}
 	p := newProxy(nil, newCollector(), options.OwnPort)
 	p.upstream = options.Upstream
 	db, err := openHistory(options.History) // before anything is sent, which must not happen in vain
@@ -66,8 +72,17 @@ func Send(request []byte, options SendOptions) (Outcome, error) {
 		return Outcome{}, fmt.Errorf("nothing was sent, the history cannot be opened: %w", err)
 	}
 	defer db.Close()
+	if options.Repeats != 0 {
+		var known bool
+		if err = db.QueryRow("SELECT EXISTS (SELECT 1 FROM exchanges WHERE id = ?)", options.Repeats).Scan(&known); err != nil {
+			return Outcome{}, fmt.Errorf("nothing was sent, the history cannot be read: %w", err)
+		}
+		if !known {
+			return Outcome{}, fmt.Errorf("nothing was sent, there is no entry %d that it could repeat", options.Repeats)
+		}
+	}
 	exchanges, left, elapsed := p.send(host, port, options.TLS, request, options.Limit)
-	found, err := keep(db, exchanges, left)
+	found, err := keep(db, exchanges, left, origin{options.Agent, options.Repeats})
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -82,16 +97,18 @@ func newCollector() *recorder {
 
 // keep stores the exchanges. The first one is the outcome, the others are named in its note,
 // with the number of those that were left out.
-func keep(db querier, exchanges []finished, left int) (Outcome, error) {
+func keep(db *sql.DB, exchanges []finished, left int, from origin) (Outcome, error) {
 	var found Outcome
 	var more []string
 	for i, e := range exchanges {
 		row := e.safeRow()
 		row[columnSource] = "replay"
-		id, err := insertRow(db, row)
+		// One by one: an odd answer nobody asked for must not cost the first exchange.
+		ids, err := store(db, []record{{row, from}})
 		if err != nil {
 			return Outcome{}, fmt.Errorf("the request was sent, but could not be recorded: %w", err)
 		}
+		id := ids[0]
 		if i > 0 {
 			more = append(more, fmt.Sprint(id))
 			continue
@@ -142,11 +159,11 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 	begun := time.Now()
 	conn, protocol, err := p.open(host, port, isTLS, wantsHTTP2(request))
 	if err != nil {
-		p.failed(host, port, isTLS, request, err)
+		p.failed("", host, port, isTLS, request, err)
 		return time.Since(begun)
 	}
 	defer conn.Close()
-	s := p.out.session(host, port, isTLS)
+	s := p.out.session("", host, port, isTLS)
 	begun = time.Now()
 	// Closing ends everything that waits, also a write to a target that does not read.
 	end := time.AfterFunc(limit, func() { conn.Close() })

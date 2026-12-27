@@ -2,6 +2,13 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
+## Unreleased
+
+- Several agents can share one history. An agent gives its name in the address of the proxy, as in `http://scanner-1:x@127.0.0.1:48080`, or in `OWLPELLET_AGENT`. Requests have `agent` and `repeats`, the id of the request they were made from, and the search knows both fields. `repeat_request`, `send_request`, `owlpellet send` and the call `replay` take them. Older histories work as they are. Update the program and the Python package together, and the host together with the sandbox: older parts do not know the new fields.
+- Security: a user name and password in the address of the proxy were sent to the target and recorded, as `Proxy-Authorization`, with requests without TLS. They were also recorded when a tunnel could not be opened or read. Now they are left out, and only a user name that fits an agent is recorded, as `agent`. Histories from before can still hold them.
+- The guide says how to delete a history.
+- `repeat_request` can set single values in a JSON body with `json` and remove them with `json_remove`. The rest of the body stays byte for byte.
+
 ## 0.2.0 - 2026-12-24
 
 - `python -m owlpellet help` and the module `owlpellet.describe` say what the installed version can do, as text for the tools of an AI agent. `docs/agents.md` shows how to build owlpellet into one.

@@ -71,6 +71,10 @@ class _Field:
     choices: tuple[tuple[str, SqlValue], ...] = ()
 
 
+# What the history knows of an entry's origin, for a query on the table exchanges.
+AGENT = "(SELECT agent FROM origins WHERE exchange_id = exchanges.id)"
+REPEATS = "(SELECT repeats FROM origins WHERE exchange_id = exchanges.id)"
+
 _FIELDS = {
     "id": _Field("id", "number", "number of the entry"),
     "host": _Field("host", "name", "host name, without the port"),
@@ -85,6 +89,12 @@ _FIELDS = {
         "choice",
         "proxy for recorded traffic, replay for requests sent again",
         (("proxy", "proxy"), ("replay", "replay")),
+    ),
+    "agent": _Field(
+        AGENT, "name", "name of the agent that sent it; a name its sender chose, not a proof"
+    ),
+    "repeats": _Field(
+        REPEATS, "number", "id of the entry it was made from; repeats=12 finds all repeats of 12"
     ),
     "protocol": _Field(
         "protocol",

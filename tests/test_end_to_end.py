@@ -47,9 +47,13 @@ class _Shop(BaseHTTPRequestHandler):
         pass
 
 
+class _ShopServer(ThreadingHTTPServer):
+    request_queue_size = 64  # with the usual 5, macOS refuses some of many at once
+
+
 @pytest.fixture(scope="module")
 def shop() -> Iterator[int]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Shop)
+    server = _ShopServer(("127.0.0.1", 0), _Shop)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server.server_address[1]
     server.shutdown()
@@ -219,6 +223,67 @@ def test_searches_replays_and_traffic_at_the_same_time(proxy: Running, shop: int
     _recorded(69)
 
 
+def _login(agent: str) -> str:
+    return f"Proxy-Authorization: Basic {base64.b64encode(f'{agent}:x'.encode()).decode()}\r\n"
+
+
+def test_three_agents_share_one_history(proxy: Running, shop: int) -> None:
+    def work(agent: str) -> None:
+        for number in range(20):
+            _browse(proxy, shop, f"/{agent}/{number}", _login(agent))
+
+    agents = ["recon", "scanner-1", "verifier"]
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(work, agents))
+    _browse(proxy, shop, "/nobody")
+    _recorded(61)
+    for agent in agents:
+        page = owlpellet.list_requests(f"agent={agent}")
+        assert page.total == 20
+        assert {row.request.agent for row in page.rows} == {agent}
+        assert {row.request.path.split("/")[1] for row in page.rows} == {agent}
+    (nobody,) = owlpellet.list_requests("-agent:*").rows
+    assert (nobody.request.path, nobody.request.agent) == ("/nobody", None)
+
+
+def test_a_repeat_names_its_original_and_its_agent(
+    proxy: Running, shop: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _browse(proxy, shop, "/order?id=1", _login("recon"))
+    _recorded(1)
+    first = owlpellet.repeat_request(1, {"params": {"id": "2"}}, agent="scanner-1")
+    monkeypatch.setenv("OWLPELLET_AGENT", "verifier")
+    second = owlpellet.repeat_request(first.request_id or "")
+    owlpellet.repeat_request("01")
+
+    seen = owlpellet.view_request(second.request_id or "").request
+    assert (seen.agent, seen.repeats) == ("verifier", first.request_id)
+    seen = owlpellet.view_request(seen.repeats or "").request
+    assert (seen.agent, seen.repeats) == ("scanner-1", "1")
+    seen = owlpellet.view_request(seen.repeats or "").request
+    assert (seen.agent, seen.repeats) == ("recon", None)
+    assert owlpellet.list_requests("repeats=1").total == 2
+    assert owlpellet.list_requests("repeats=1 agent=verifier").total == 1
+
+
+@pytest.mark.parametrize(
+    ("wrong", "problem"),
+    [
+        ({"agent": "a b"}, "no name for an agent"),
+        ({"repeats": 99}, "no entry 99"),
+        ({"repeats": "#1"}, "needs the id of an entry, not #1"),
+    ],
+)
+def test_a_wrong_origin_stops_the_request(
+    proxy: Running, shop: int, wrong: dict[str, Any], problem: str
+) -> None:
+    with pytest.raises(owlpellet.ProxyError, match=f"othing was sent.*{problem}"):
+        owlpellet.send_request(
+            b"GET / HTTP/1.1\r\n\r\n", host="127.0.0.1", port=shop, is_tls=False, **wrong
+        )
+    assert owlpellet.list_requests().total == 0
+
+
 def test_a_large_upload_is_repeated_whole(proxy: Running, shop: int) -> None:
     body = "x" * 3_000_000
     _browse(proxy, shop, "/upload", body=body)
@@ -316,6 +381,11 @@ def test_another_program_is_answered(
     found = ask(serve, "get_exchange", request_id=sent["request_id"])["result"]
     assert base64.b64decode(found["request_raw"]) == raw
     assert ask(serve, "list_requests", filter_="source=replay")["result"]["total"] == 1
+    origin = {"agent": "scanner-1", "repeats": sent["request_id"]}
+    again = ask(serve, "replay", raw=base64.b64encode(raw).decode(), target=target, **origin)
+    (row,) = ask(serve, "list_requests", filter_="agent=scanner-1")["result"]["rows"]
+    assert row["request"]["id"] == again["result"]["request_id"]
+    assert row["request"]["repeats"] == sent["request_id"]
     assert "Try: status=1" in ask(serve, "list_requests", filter_="statuss=1")["error"]
 
 

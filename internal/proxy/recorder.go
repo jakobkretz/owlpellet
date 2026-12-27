@@ -54,6 +54,11 @@ CREATE INDEX IF NOT EXISTS exchanges_by_host ON exchanges (
     host COLLATE NOCASE, created_at, id, status, method, response_length, roundtrip_ms,
     source, protocol
 );
+CREATE TABLE IF NOT EXISTS origins (
+    exchange_id INTEGER PRIMARY KEY,
+    agent TEXT,
+    repeats INTEGER
+);
 CREATE TABLE IF NOT EXISTS scopes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -73,20 +78,12 @@ const (
 	columnResponse = 16
 )
 
-type querier interface {
-	Exec(query string, args ...any) (sql.Result, error)
-}
+const insertOrigin = "INSERT INTO origins (exchange_id, agent, repeats) VALUES (?, nullif(?, ''), nullif(?, 0))"
 
-// insertRow stores one entry and returns its id.
-func insertRow(db querier, row []any) (int64, error) {
-	done, err := db.Exec(insert, row...)
-	for try := 1; try < busyTries && isBusy(err); try++ {
-		done, err = db.Exec(insert, row...)
-	}
-	if err != nil {
-		return 0, err
-	}
-	return done.LastInsertId()
+// origin says where a request came from, as far as that is known.
+type origin struct {
+	agent   string // the name its sender gave, or nothing
+	repeats int64  // the entry it was made from, or 0
 }
 
 type finished struct {
@@ -94,6 +91,13 @@ type finished struct {
 	port  int
 	isTLS bool
 	*exchange
+	from origin
+}
+
+// record is an entry as the tables hold it.
+type record struct {
+	row  []any
+	from origin
 }
 
 // recorder writes finished exchanges to the history. Full queues make the traffic wait:
@@ -101,7 +105,7 @@ type finished struct {
 type recorder struct {
 	db       *sql.DB
 	finished chan finished
-	rows     chan []any
+	rows     chan record
 	stored   chan struct{}
 
 	mu       sync.Mutex
@@ -148,14 +152,14 @@ func openRecorder(path string) (*recorder, error) {
 		return nil, err
 	}
 	r := &recorder{
-		db: db, finished: make(chan finished, waiting), rows: make(chan []any, waiting),
+		db: db, finished: make(chan finished, waiting), rows: make(chan record, waiting),
 		stored: make(chan struct{}), sessions: map[*session]struct{}{},
 	}
 	var readers sync.WaitGroup
 	for range runtime.NumCPU() {
 		readers.Go(func() {
 			for e := range r.finished {
-				r.rows <- e.safeRow()
+				r.rows <- record{e.safeRow(), e.from}
 			}
 		})
 	}
@@ -164,8 +168,8 @@ func openRecorder(path string) (*recorder, error) {
 	return r, nil
 }
 
-func (r *recorder) session(host string, port int, isTLS bool) *session {
-	s := &session{host: host, port: port, isTLS: isTLS, out: r, answered: make(chan struct{}, 1)}
+func (r *recorder) session(agent, host string, port int, isTLS bool) *session {
+	s := &session{agent: agent, host: host, port: port, isTLS: isTLS, out: r, answered: make(chan struct{}, 1)}
 	s.reader = &http1{s: s}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -207,10 +211,10 @@ func (r *recorder) close(limit time.Duration) {
 
 func (r *recorder) write() {
 	defer close(r.stored)
-	batch := make([][]any, 0, batchSize)
-	for row := range r.rows {
-		batch = append(batch[:0], row)
-		size := weight(row)
+	batch := make([]record, 0, batchSize)
+	for next := range r.rows {
+		batch = append(batch[:0], next)
+		size := weight(next.row)
 	fill:
 		for len(batch) < batchSize && size < batchBytes {
 			select {
@@ -219,21 +223,18 @@ func (r *recorder) write() {
 					break fill
 				}
 				batch = append(batch, next)
-				size += weight(next)
+				size += weight(next.row)
 			default:
 				break fill
 			}
 		}
-		err := r.store(batch)
-		for try := 1; try < busyTries && isBusy(err); try++ {
-			err = r.store(batch)
-		}
+		_, err := store(r.db, batch)
 		if isBusy(err) {
 			log.Printf("Could not record %d requests: %v", len(batch), err)
 		} else if err != nil {
 			// One bad entry must not cost the others.
 			for i := range batch {
-				if err := r.store(batch[i : i+1]); err != nil {
+				if _, err := store(r.db, batch[i:i+1]); err != nil {
 					log.Printf("Could not record a request: %v", err)
 				}
 			}
@@ -257,23 +258,42 @@ func isBusy(err error) bool {
 	return errors.As(err, &problem) && problem.Code()&0xff == sqlite3.SQLITE_BUSY
 }
 
-func (r *recorder) store(batch [][]any) error {
-	tx, err := r.db.Begin()
+// store keeps all of the batch or nothing, and returns the ids.
+func store(db *sql.DB, batch []record) (ids []int64, err error) {
+	ids, err = storeOnce(db, batch)
+	for try := 1; try < busyTries && isBusy(err); try++ {
+		ids, err = storeOnce(db, batch)
+	}
+	return ids, err
+}
+
+func storeOnce(db *sql.DB, batch []record) ([]int64, error) {
+	tx, err := db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck // does nothing after the commit
 	stmt, err := tx.Prepare(insert)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer stmt.Close()
-	for _, row := range batch {
-		if _, err = stmt.Exec(row...); err != nil {
-			return err
+	ids := make([]int64, len(batch))
+	for i, e := range batch {
+		done, err := stmt.Exec(e.row...)
+		if err != nil {
+			return nil, err
+		}
+		if ids[i], err = done.LastInsertId(); err != nil {
+			return nil, err
+		}
+		if e.from != (origin{}) {
+			if _, err = tx.Exec(insertOrigin, ids[i], e.from.agent, e.from.repeats); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return tx.Commit()
+	return ids, tx.Commit()
 }
 
 // safeRow gives up the answer when it cannot be read, not the entry and not the proxy.

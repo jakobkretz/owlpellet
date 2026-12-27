@@ -34,6 +34,26 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - An entry is written when its exchange ends. A request that is still waiting, or a long stream, is not in the history until it has ended.
 - If the history cannot be written, for example because the disk is full, entries are lost and a line is written to the log (standard error).
 
+## Several agents
+
+Agents or testers that work together can use one proxy and one history. Each gives its name in the address of the proxy:
+
+```bash
+curl -x http://scanner-1:x@127.0.0.1:48080 --cacert ~/.owlpellet/ca.crt "https://example.com/?id=1"
+```
+
+- The password does not matter, but some clients send no name without one.
+- A name has up to 64 letters, digits, dots, `-` and `_`. The proxy ignores any other name and records the traffic without one.
+- `repeat_request` and `send_request` take the name from `agent`, or from `OWLPELLET_AGENT`. They send nothing when the name is not allowed.
+- A repeated request holds the id of the one it was made from in `repeats`. `repeats=12` finds all repeats of entry 12. To go back to the first request, follow `repeats` from entry to entry.
+- `agent=scanner-1` finds the traffic of one agent, and `-agent:*` finds what has no name.
+- Browsers built on Chromium send a name only when a proxy asks for it, which owlpellet never does. Their traffic has no name.
+- A name is a label, not a proof. Any program that reaches the proxy can use any name.
+
+## Cleaning up
+
+owlpellet never deletes anything, and the history has no limit in size. Use one history for each test, with `-history` or `OWLPELLET_HISTORY`. To delete it, end the proxy, the index and all programs that read the history. Then delete the whole set of files: `history.db`, `history-index.db`, and those with `-wal` and `-shm` at the end. Without the last ones, passwords and tokens can stay behind.
+
 ## Limits
 
 - HTTP/3 (QUIC) is not supported. The proxy takes TCP connections only.
@@ -46,7 +66,8 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - If the target answers before it has taken the whole request or body, the `note` says how many bytes were sent.
 - A request whose body was cut in the record is not sent again, unless `modifications` holds a new `body`. A recorded WebSocket message cannot be repeated.
 - A repeated request (`repeat_request` or `owlpellet send`) that gets no answer within 30 seconds ends with an error that says so. The proxy itself has no such limit.
-- For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` header. Nothing else changes.
+- For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` and `Proxy-Authorization` header. Nothing else changes.
+- owlpellet asks for no user name or password. If the address of the proxy has them, as in `http://name:password@127.0.0.1:48080`, they are not passed to the target, and only the name is recorded, see [Several agents](#several-agents). One exception: after a request whose end is not clear, or a head that comes in pieces with long pauses, what follows is passed on and recorded as it is, and its agent can be wrong. To send `Proxy-Authorization` to a target on purpose, use `send_request`.
 - owlpellet has no list of allowed targets. It sends to whatever it is asked to.
 
 ## What it cannot test
@@ -94,6 +115,8 @@ Put a value with spaces, parentheses or quotes into double quotes. Inside double
 | `query`    | text   | `:` `=` `!=` `~`               | query of the URL, without the question mark; `=` is exact and case-sensitive                         |
 | `ext`      | name   | `:` `=` `!=` `~`               | file extension of the path, without the dot; case does not matter                                    |
 | `source`   | choice | `=` `:` `!=`                   | `proxy` for recorded traffic, `replay` for requests sent again                                       |
+| `agent`    | name   | `:` `=` `!=` `~`               | name of the agent that sent it, see [Several agents](#several-agents); case does not matter          |
+| `repeats`  | number | number operators               | id of the entry it was made from                                                                     |
 | `protocol` | choice | `=` `:` `!=`                   | `http1`, `http2` or `websocket`                                                                      |
 | `time`     | date   | `=` `!=` `>` `>=` `<` `<=`     | when the request was sent: `-30m`, `-24h` or `-7d` (units s, m, h, d, w) back from now, or an ISO time such as `2026-01-31T14:00:00Z` |
 | `request`  | raw    | `:` `~`                        | the whole request, head and body                                                                     |
@@ -165,8 +188,8 @@ for row in list_requests("host=shop.test method=POST", first=20).rows:
 | -------- | ------- |
 | `list_requests(search, *, first, after, sort_by, sort_order, scope_id)` | A page with `rows`, `total`, `has_next` and `end_cursor` |
 | `view_request(request_id)` | An exchange with `request`, `request_raw`, `response_raw` and `note` (the raw parts are `bytes`) |
-| `repeat_request(request_id, modifications)` | The outcome with `ok`, `request_id`, `error`, `elapsed_ms`, `response_raw` and `note` |
-| `send_request(raw, *, host, port, is_tls)` | The outcome of sending exactly these bytes |
+| `repeat_request(request_id, modifications, *, agent)` | The outcome with `ok`, `request_id`, `error`, `elapsed_ms`, `response_raw` and `note` |
+| `send_request(raw, *, host, port, is_tls, agent, repeats)` | The outcome of sending exactly these bytes |
 | `response_summary(raw)` | Status, headers, length and the first 8192 characters of the body |
 | `list_sitemap(parent_id, *, scope_id, depth, page)` | A dictionary with hosts, or with what lies below `parent_id` |
 | `view_sitemap_entry(entry_id)` | A dictionary with the newest requests and the names of the parameters |
@@ -184,15 +207,19 @@ The environment says where things are:
 | `OWLPELLET_PROXY` | the program that sends | `owlpellet`, on the `PATH` |
 | `OWLPELLET_ADDRESS` | where the proxy listens | `127.0.0.1:48080` |
 | `OWLPELLET_UPSTREAM` | `host:port` of an HTTP proxy that `repeat_request` and `send_request` go out through | none |
+| `OWLPELLET_AGENT` | the name that `repeat_request` and `send_request` record as the sender | none |
 
 ### `repeat_request`
 
-`modifications` can have `method`, `url`, `params` (query keys to add, change or remove), `headers`, `body` and `cookies`. Each one replaces only what it names.
+`modifications` can have `method`, `url`, `params` (query keys to add, change or remove), `headers`, `body`, `json`, `json_remove` and `cookies`. Each one replaces only what it names.
 
 - Everything that is not named is sent unchanged, including odd headers, line endings and encodings.
 - `None` as a value in `params`, `headers` or `cookies` removes that entry. This sends a request without its login: `{"headers": {"Authorization": None}, "cookies": {"session": None}}`.
 - Another `method` leaves the body and its headers as they are. To turn a POST into a GET without a body, use `{"method": "GET", "body": ""}`.
 - A list as a value in `params` gives the parameter once for each entry. `body` is text or `bytes`.
+- `json` sets single values in a JSON body and leaves every other byte of it alone: `{"json": {"user.id": 2, "items.0.price": 1}}`. Lists count from 0, and the next free number adds an entry. An object gets what it does not have yet. Here `None` is the value `null`; to remove something, name it in `json_remove`: `["user.role"]`.
+- A path with dots in a key is written as a JSON pointer: `/user.name/id`. If a key is there twice, both are changed.
+- A body that is compressed or no JSON gives an error. Give a whole new `body` then. With `body` and `json` together, `json` changes the new body.
 - Changed `cookies` go into one `Cookie` header, also when the recorded request had several.
 - A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding` or removes `Content-Length`, for example to test for request smuggling. An empty body gets `Content-Length: 0` with POST, PUT and PATCH, because some servers answer 411 without it, and no length with other methods.
 - A new host in `url` also sets `Host`, unless `headers` gives or removes it.
