@@ -2,7 +2,7 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
-## Unreleased
+## 0.4.0 - 2026-12-27
 
 - `-first-id` sets the lowest id of new entries, so that several histories of one test have different ids.
 - The folder of `-ca` is made when it is missing. Before, the proxy ended with an error.
