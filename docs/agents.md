@@ -57,7 +57,7 @@ from owlpellet.backend import ProxyError
 from owlpellet.message import modified
 
 
-def repeat(request_id, modifications):
+def repeat(request_id, modifications, agent=None):
     recorded = view_request(request_id)
     if problem := recorded.why_not_repeatable(new_body="body" in modifications):
         raise ProxyError(problem)
@@ -65,7 +65,12 @@ def repeat(request_id, modifications):
     target = draft.target
     check(target, draft.request)  # yours: permitted host and port, dangerous actions
     return send_request(
-        draft.request.encode(), host=target.host, port=target.port, is_tls=target.is_tls
+        draft.request.encode(),
+        host=target.host,
+        port=target.port,
+        is_tls=target.is_tls,
+        agent=agent,  # who sends it, if you have several agents
+        repeats=request_id,  # so that the history knows where it came from
     )
 ```
 
@@ -76,6 +81,22 @@ def repeat(request_id, modifications):
 - If the agent must not see secrets, let it write placeholders and fill them in with `draft.filled(...)` after the check. Pass the pattern of the placeholders to `modified(..., placeholders=...)`, and mask the answer with `response_summary(raw, mask=...)`.
 
 Scripts that import owlpellet, or that use `curl`, do not pass this check. Only the network can hold them: let the sandbox reach nothing but the permitted targets.
+
+## Several agents
+
+Let all agents of one test use the same proxy and the same history, and a new history for each test. Then every agent finds what the others have seen. Set two variables for the programs of each agent:
+
+```bash
+export http_proxy=http://scanner-1:x@127.0.0.1:48080 https_proxy=http://scanner-1:x@127.0.0.1:48080
+export OWLPELLET_AGENT=scanner-1
+```
+
+- Some programs read `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` instead. Set them to the same address.
+- Check that no profile of the shell sets the variables again without the name.
+- Tools outside of the sandbox that use `python -m owlpellet serve` give `agent` and `repeats` with each call `replay`. Both can be left out.
+- An agent that checks the work of another one looks at the entry, repeats it with `repeat_request`, and names both ids in its report.
+- `agent` is a label, not a proof: in one sandbox each agent can use the name of another, and can change the history. Keep evidence that has to hold outside of the sandbox.
+- Findings, severity and approvals are not part of owlpellet. Let your findings name the ids of the entries.
 
 ## The check
 

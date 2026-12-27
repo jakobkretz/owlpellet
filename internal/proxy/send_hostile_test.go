@@ -174,7 +174,7 @@ func TestNothingIsSentWithoutAHistory(t *testing.T) {
 
 func TestCookiesInSeveralFieldsAreOneHeader(t *testing.T) {
 	found := make(chan finished, 1)
-	s := (&recorder{finished: found, sessions: map[*session]struct{}{}}).session("a", 443, true)
+	s := (&recorder{finished: found, sessions: map[*session]struct{}{}}).session("", "a", 443, true)
 	h := newHTTP2(s)
 	h.requestFields(1, []hpack.HeaderField{
 		{Name: ":method", Value: "GET"}, {Name: ":path", Value: "/"}, {Name: "cookie", Value: "session=1"},

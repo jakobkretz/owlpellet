@@ -1,8 +1,6 @@
 package proxy
 
 import (
-	"database/sql"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -74,13 +72,14 @@ func TestABodyTheTargetDidNotTakeIsNamed(t *testing.T) {
 	}
 }
 
-type fullDisk struct{}
-
-func (fullDisk) Exec(string, ...any) (sql.Result, error) { return nil, errors.New("disk is full") }
-
 func TestSentButNotRecordedIsAnError(t *testing.T) {
-	e := finished{"a", 80, false, &exchange{method: "GET", path: "/"}}
-	if _, err := keep(fullDisk{}, []finished{e}, 0); err == nil || !strings.Contains(err.Error(), "was sent, but could not be recorded: disk is full") {
+	db, err := openHistory(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	e := finished{host: "a", port: 80, exchange: &exchange{method: "GET", path: "/"}}
+	if _, err := keep(db, []finished{e}, 0, origin{}); err == nil || !strings.Contains(err.Error(), "was sent, but could not be recorded: sql: database is closed") {
 		t.Errorf("%v", err)
 	}
 }
@@ -103,13 +102,13 @@ func TestTheRecorderKeepsWhatItCan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	good := finished{"a", 80, false, &exchange{method: "GET", path: "/"}}.row()
+	good := record{row: finished{host: "a", port: 80, exchange: &exchange{method: "GET", path: "/"}}.row()}
 	r.rows <- good // waits for the lock with the first try
 	time.Sleep(20 * time.Millisecond)
 	for range 5 {
 		r.rows <- good
 	}
-	r.rows <- []any{"not a row"}
+	r.rows <- record{row: []any{"not a row"}}
 	r.rows <- good
 	time.Sleep(200 * time.Millisecond)
 	if err := lock.Rollback(); err != nil {

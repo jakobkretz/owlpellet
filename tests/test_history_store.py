@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -321,3 +323,29 @@ def test_raw_requests_come_newest_first(store: HistoryStore) -> None:
     for moment in (3.0, 1.0, 2.0):
         store.record(replace(_entry(), created_at=moment))
     assert [found.id for found in store.list_raw_requests("", first=2)] == ["1", "3"]
+
+
+def test_a_history_from_before_agents_is_read_and_continued(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    with HistoryStore(path) as store:
+        store.record(_entry())
+    with closing(sqlite3.connect(path)) as raw:
+        raw.execute("DROP TABLE origins")
+    with HistoryStore(path) as store:
+        store.record(replace(_entry(), agent="Scanner-1", repeats=1))
+        rows = store.list_requests(sort_order="asc").rows
+        assert [(row.request.agent, row.request.repeats) for row in rows] == [
+            (None, None),
+            ("Scanner-1", "1"),
+        ]
+        for search, ids in {
+            "agent=scanner-1": ["2"],
+            "agent:SCAN": ["2"],
+            "agent~^Sc": ["2"],
+            "agent!=scanner-1": ["1"],
+            "-agent:*": ["1"],
+            "repeats=1": ["2"],
+            "repeats:*": ["2"],
+            "repeats!=1": ["1"],
+        }.items():
+            assert [row.request.id for row in store.list_requests(filter_=search).rows] == ids

@@ -10,6 +10,7 @@ The environment says where things are:
     OWLPELLET_PROXY     the program that sends (default owlpellet, on the PATH)
     OWLPELLET_ADDRESS   where the proxy listens (default 127.0.0.1:48080)
     OWLPELLET_UPSTREAM  host:port of an HTTP proxy that is the way out
+    OWLPELLET_AGENT     the name that repeat_request and send_request record as the sender
 
 Only the standard library is used.
 """
@@ -20,6 +21,7 @@ import base64
 import dataclasses
 import json
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -102,9 +104,10 @@ def list_requests(
     """Recorded requests that match ``search``, for example ``host=shop.test status>=400``.
 
     Each of ``.rows`` has ``.request`` (id, host, port, method, path, query, is_tls,
-    created_at) and ``.response`` (status_code, length, roundtrip_ms) or None. ``.total``
-    counts all matches, or is None when that takes too long. While ``.has_next`` is true,
-    ``.end_cursor`` is the ``after`` of the next page. ``first`` is at most 1000.
+    created_at, agent, repeats) and ``.response`` (status_code, length, roundtrip_ms) or
+    None. ``.total`` counts all matches, or is None when that takes too long. While
+    ``.has_next`` is true, ``.end_cursor`` is the ``after`` of the next page. ``first`` is at
+    most 1000.
 
     ``sort_by`` is timestamp, host, method, path, status_code, response_time, response_size
     or source, ``sort_order`` is desc or asc. ``scope_id`` names a filter of ``scope_rules``.
@@ -133,12 +136,16 @@ def view_request(request_id: str | int) -> Exchange:
 
 
 def repeat_request(
-    request_id: str | int, modifications: dict[str, Any] | None = None
+    request_id: str | int,
+    modifications: dict[str, Any] | None = None,
+    *,
+    agent: str | None = None,
 ) -> ReplayOutcome:
     """Send a recorded request again, changed only where ``modifications`` says so, for
     example ``{"method": "PUT", "headers": {"Authorization": None}}``.
 
-    Everything else stays byte for byte the same.
+    Everything else stays byte for byte the same. The new exchange names the recorded one
+    in ``.repeats``. ``agent`` is as in ``send_request``.
 
     ``.ok`` is False when no answer came, ``.error`` says why. ``.response_raw`` holds the
     answer as bytes, ``.request_id`` the id of the new exchange, ``.elapsed_ms`` the time
@@ -150,15 +157,29 @@ def repeat_request(
     draft = modified(recorded.request, recorded.request_raw or b"", modifications or {})
     target = draft.target
     return send_request(
-        draft.request.encode(), host=target.host, port=target.port, is_tls=target.is_tls
+        draft.request.encode(),
+        host=target.host,
+        port=target.port,
+        is_tls=target.is_tls,
+        agent=agent,
+        repeats=recorded.request.id,
     )
 
 
-def send_request(raw: bytes, *, host: str, port: int, is_tls: bool) -> ReplayOutcome:
+def send_request(
+    raw: bytes,
+    *,
+    host: str,
+    port: int,
+    is_tls: bool,
+    agent: str | None = None,
+    repeats: str | int | None = None,
+) -> ReplayOutcome:
     """Send exactly these bytes, valid HTTP or not, and record the exchange.
 
-    A first line that ends in ``HTTP/2`` is sent as HTTP/2. The outcome is as in
-    ``repeat_request``.
+    A first line that ends in ``HTTP/2`` is sent as HTTP/2. ``agent`` is the name recorded
+    as the sender, else that in OWLPELLET_AGENT. ``repeats`` is the id of the entry this
+    request was made from. The outcome is as in ``repeat_request``.
     """
     target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     command = [os.environ.get("OWLPELLET_PROXY", _SENDER), "send", "-history", str(_history())]
@@ -166,6 +187,12 @@ def send_request(raw: bytes, *, host: str, port: int, is_tls: bool) -> ReplayOut
     command += ["-own-port", str(_address()[1])]
     if upstream := os.environ.get("OWLPELLET_UPSTREAM"):
         command += ["-upstream", upstream]
+    if agent := agent or os.environ.get("OWLPELLET_AGENT"):
+        command += [f"-agent={agent}"]
+    if repeats is not None:
+        if not re.fullmatch(r"[0-9]{1,18}", str(repeats)):
+            raise ProxyError(f"Nothing was sent, repeats needs the id of an entry, not {repeats}")
+        command += [f"-repeats={int(repeats)}"]  # Go would read 010 as 8
     try:
         done = subprocess.run(  # noqa: S603  # nosec B603
             command, input=raw, capture_output=True, check=False, timeout=_SENDER_SECONDS
@@ -262,7 +289,14 @@ def _call(store: HistoryStore, method: str, arguments: dict[str, Any]) -> Any:
     if method == "replay":
         target = Target(**arguments["target"])
         raw = base64.b64decode(arguments["raw"])
-        return send_request(raw, host=target.host, port=target.port, is_tls=target.is_tls)
+        return send_request(
+            raw,
+            host=target.host,
+            port=target.port,
+            is_tls=target.is_tls,
+            agent=arguments.get("agent"),
+            repeats=arguments.get("repeats"),
+        )
     if method not in _CALLS:
         raise ProxyError(f"There is no call {method}")
     return getattr(store, method)(**arguments)

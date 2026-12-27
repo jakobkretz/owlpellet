@@ -33,7 +33,13 @@ from owlpellet.backend import (
     RequestInfo,
     ResponseInfo,
 )
-from owlpellet.history_filter import Condition, compile_filter, register_functions
+from owlpellet.history_filter import (
+    AGENT,
+    REPEATS,
+    Condition,
+    compile_filter,
+    register_functions,
+)
 from owlpellet.history_index import containing, index_file, keep_indexed
 from owlpellet.sitemap import RAW_LIMIT, Place, entry_details, entry_page
 
@@ -81,6 +87,11 @@ CREATE INDEX IF NOT EXISTS exchanges_by_host ON exchanges (
     host COLLATE NOCASE, created_at, id, status, method, response_length, roundtrip_ms,
     source, protocol
 );
+CREATE TABLE IF NOT EXISTS origins (
+    exchange_id INTEGER PRIMARY KEY,
+    agent TEXT,
+    repeats INTEGER
+);
 CREATE TABLE IF NOT EXISTS scopes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -90,7 +101,7 @@ CREATE TABLE IF NOT EXISTS scopes (
 """
 _INFO = (
     "id, host, port, method, path, query, is_tls, created_at, "
-    "status, response_length, answered_at, roundtrip_ms"
+    f"status, response_length, answered_at, roundtrip_ms, {AGENT}, {REPEATS}"
 )
 # A page may make a browser ask for addresses of a megabyte, a thousand to a list.
 _SHORT_INFO = _INFO.replace(
@@ -140,6 +151,8 @@ class Recording:
     answer: Answer | None = None
     error: str | None = None
     protocol: Literal["http1", "http2", "websocket"] = "http1"
+    agent: str | None = None
+    repeats: int | None = None
 
 
 def _also_without_index[**P, R](
@@ -238,7 +251,13 @@ class HistoryStore:
                 ),
             )
         ) as cursor:
-            return str(cursor.lastrowid)
+            number = cursor.lastrowid
+        if entry.agent or entry.repeats:
+            self._db.execute(
+                "INSERT INTO origins (exchange_id, agent, repeats) VALUES (?, ?, ?)",
+                (number, entry.agent, entry.repeats),
+            )
+        return str(number)
 
     @_also_without_index
     def list_requests(
@@ -508,7 +527,7 @@ def _number(text: str) -> int:
 
 
 def _request(info: list[object] | tuple[object, ...]) -> RequestInfo:
-    number, host, port, method, path, query, is_tls, created_at, *_ = info
+    number, host, port, method, path, query, is_tls, created_at, *_, agent, repeats = info
     return RequestInfo(
         id=str(number),
         host=str(host),
@@ -518,6 +537,8 @@ def _request(info: list[object] | tuple[object, ...]) -> RequestInfo:
         query=str(query),
         is_tls=bool(is_tls),
         created_at=_time(created_at),
+        agent=None if agent is None else str(agent),
+        repeats=None if repeats is None else str(repeats),
     )
 
 

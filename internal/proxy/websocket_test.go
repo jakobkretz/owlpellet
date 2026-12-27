@@ -59,7 +59,7 @@ func TestWebSocketMessages(t *testing.T) {
 
 	for _, size := range []int{1, 7, len(sent)} {
 		out := &recorder{finished: make(chan finished, 20), sessions: map[*session]struct{}{}}
-		s := out.session("h", 1, true)
+		s := out.session("", "h", 1, true)
 		s.reader = newWebSocket(s, &exchange{path: "/ws?a", status: 101})
 		for from := 0; from < len(sent); from += size {
 			s.see(true, sent[from:min(from+size, len(sent))])
@@ -95,7 +95,7 @@ func FuzzReadingTheCopy(f *testing.F) {
 				e.row()
 			}
 		}()
-		s := out.session("h", 1, false)
+		s := out.session("", "h", 1, false)
 		step := int(size) + 1
 		for from := 0; from < max(len(client), len(target)); from += step {
 			if from < len(client) {

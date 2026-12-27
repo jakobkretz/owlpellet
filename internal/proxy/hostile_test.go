@@ -17,7 +17,7 @@ import (
 func recorded(t *testing.T, reader func(*session) observer, turns ...string) []finished {
 	t.Helper()
 	out := &recorder{finished: make(chan finished, 100), sessions: map[*session]struct{}{}}
-	s := out.session("h", 1, false)
+	s := out.session("", "h", 1, false)
 	if reader != nil {
 		s.reader = reader(s)
 	}

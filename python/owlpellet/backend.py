@@ -35,7 +35,11 @@ _CUT_BODY = "bytes of the request body were recorded"
 
 @dataclass(frozen=True)
 class RequestInfo:
-    """A recorded request. ``id`` is a number as text and grows with each request."""
+    """A recorded request. ``id`` is a number as text and grows with each request.
+
+    ``agent`` is the name its sender gave, which proves nothing. ``repeats`` is the id of
+    the request it was made from.
+    """
 
     id: str
     host: str
@@ -45,6 +49,8 @@ class RequestInfo:
     query: str
     is_tls: bool
     created_at: datetime
+    agent: str | None = None
+    repeats: str | None = None
 
 
 @dataclass(frozen=True)
