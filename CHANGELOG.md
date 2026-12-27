@@ -2,6 +2,12 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
+## 0.4.1 - 2026-12-27
+
+- A request whose target sent only an interim answer, such as `100 Continue`, is recorded without a response. Before, it had the status 0, `-status:*` did not find it, and `repeat_request` gave no `error`.
+- When the `:authority` and the `host` field of an HTTP/2 request differ, both are recorded, and a repeat sends both. Before, the `:authority` was lost. A check of the target has to look at all `Host` lines, see `docs/agents.md`.
+- `docs/agents.md` shows the whole way from the installation to saved evidence, with a small client for tools outside of the sandbox. The guide lists all calls of `python -m owlpellet serve`.
+
 ## 0.4.0 - 2026-12-27
 
 - `-first-id` sets the lowest id of new entries, so that several histories of one test have different ids.

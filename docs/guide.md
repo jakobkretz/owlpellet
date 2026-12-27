@@ -2,6 +2,8 @@
 
 - [Running the proxy](#running-the-proxy)
 - [What is recorded](#what-is-recorded)
+- [Several agents](#several-agents)
+- [Cleaning up](#cleaning-up)
 - [Limits](#limits)
 - [What it cannot test](#what-it-cannot-test)
 - [Searching](#searching)
@@ -29,6 +31,7 @@ When a target cannot be reached, the client gets status 502 and one line of text
 ## What is recorded
 
 - Each request with its head and body, and its answer with the response head and body.
+- An HTTP/2 request is written like HTTP/1, with its `:authority` as the first `host` line. If the client also sent a `host` field with another value, both lines are there, and a repeat sends both.
 - Requests sent again, from Python or with `owlpellet send`. They have the source `replay`.
 - Each WebSocket message as an entry of its own, with the protocol `websocket`.
 - Bodies up to 10 MiB each. A longer body is cut in the record, and the entry's `note` says so. Response bodies are stored unpacked (gzip, deflate, br and zstd), and the unpacked body is cut at 10 MiB too.
@@ -200,7 +203,7 @@ A call that is refused raises `ProxyError` with the reason.
 
 `python -m owlpellet help` prints all functions, modifications and search fields of the installed version. The module `owlpellet.describe` has the same texts for the tools of an AI agent; [Building owlpellet into an AI agent](agents.md) shows how to use them.
 
-The environment says where things are:
+The environment says where things are. The proxy itself does not read these variables, only its options:
 
 | Variable | Meaning | Default |
 | -------- | ------- | ------- |
@@ -248,4 +251,17 @@ Named filters for `scope_id` of the other functions. They change only what is sh
 {"id": 1, "method": "list_requests", "arguments": {"filter_": "status>=500"}, "seconds": 30}
 ```
 
-The answer has the same `id` and either `result` or `error`. Bytes are written in Base64. The methods are `wait`, which waits until the proxy listens, `replay` with `raw` and `target`, and the methods of `HistoryStore`. A call that takes longer than `seconds` ends the process, because Python cannot interrupt a regular expression.
+The answer has the same `id` and either `result` or `error`. Bytes are written in Base64. A call that takes longer than `seconds`, a whole number, ends the process, because Python cannot interrupt a regular expression. A line that is no JSON ends it too.
+
+| Method | Arguments |
+| ------ | --------- |
+| `wait` | None. Waits up to 40 seconds until the proxy listens |
+| `replay` | `raw`, `target` with `host`, `port` and `is_tls`, and if wanted `agent` and `repeats` |
+| `list_requests` | As in Python, but the search is called `filter_` |
+| `list_raw_requests` | `filter_` and `first`. The bytes of the requests, newest first; long ones are cut |
+| `get_exchange` | `request_id`, as text. The result is `null` when there is no such entry |
+| `existing_ids` | `request_ids`, a list of texts. The result holds those that are there |
+| `sitemap`, `sitemap_entry` | As `list_sitemap` and `view_sitemap_entry` |
+| `list_scopes`, `get_scope`, `create_scope`, `update_scope`, `delete_scope` | `scope_id`, `name`, `allowlist` and `denylist`, as far as they apply |
+
+[Building owlpellet into an AI agent](agents.md#5-call-it-from-outside-of-the-sandbox) has a small client for it.

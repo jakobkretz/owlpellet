@@ -154,6 +154,10 @@ func TestSendReportsWhyNoAnswerCame(t *testing.T) {
 	if found, _ = sentTo(t, gone, false, request, 5*time.Second, nil); found.Error == "" || found.ElapsedMS > 2000 {
 		t.Errorf("closed: %+v", found)
 	}
+	interim := raw(t, func(c *net.TCPConn) { _, _ = io.WriteString(c, "HTTP/1.1 100 Continue\r\n\r\n") })
+	if found, entries = sentTo(t, interim, false, request, 5*time.Second, nil); found.Error == "" || found.Response != nil || entries[0].status != -1 {
+		t.Errorf("only an interim answer: %+v", found)
+	}
 	half := raw(t, func(c *net.TCPConn) {
 		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart")
 		_, _ = io.Copy(io.Discard, c)

@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -200,7 +201,8 @@ func (h *http2) requestFields(stream uint32, fields []hpack.HeaderField, now tim
 	e := &exchange{protocol: "http2", created: now}
 	var host string
 	var others []hpack.HeaderField
-	named, cookies := false, -1
+	var hosts []string
+	cookies := -1
 	for _, f := range fields {
 		switch f.Name {
 		case ":method":
@@ -218,12 +220,15 @@ func (h *http2) requestFields(stream uint32, fields []hpack.HeaderField, now tim
 			cookies = len(others)
 			others = append(others, f)
 		default:
-			named = named || f.Name == "host"
+			if f.Name == "host" {
+				hosts = append(hosts, f.Value)
+			}
 			others = append(others, f)
 		}
 	}
 	e.head = []byte(e.method + " " + e.path + " HTTP/2.0\r\n")
-	if host != "" && !named {
+	// A host field that says something else stays too. send takes the first line for :authority.
+	if host != "" && !slices.Equal(hosts, []string{host}) {
 		e.head = append(e.head, "host: "+host+"\r\n"...)
 	}
 	e.head = insertFields(append(e.head, "\r\n"...), others)

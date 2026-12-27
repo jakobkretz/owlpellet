@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -182,5 +183,39 @@ func TestCookiesInSeveralFieldsAreOneHeader(t *testing.T) {
 	}, time.Now())
 	if head := string(h.streams[1].head); head != "GET / HTTP/2.0\r\ncookie: session=1; theme=dark\r\nx-a: b\r\n\r\n" {
 		t.Errorf("%q", head)
+	}
+}
+
+func TestTwoNamesOfAHostAreKeptAndSentAgain(t *testing.T) {
+	for _, c := range []struct {
+		hosts []string // :authority, then the host fields
+		want  string
+	}{
+		{[]string{"shop.test"}, "host: shop.test\r\n"},
+		{[]string{"shop.test", "shop.test"}, "host: shop.test\r\n"},
+		{[]string{"shop.test", "internal.test"}, "host: shop.test\r\nhost: internal.test\r\n"},
+		{[]string{"shop.test", "shop.test", "internal.test"}, "host: shop.test\r\nhost: shop.test\r\nhost: internal.test\r\n"},
+		{[]string{"", "internal.test"}, "host: internal.test\r\n"},
+	} {
+		s := (&recorder{finished: make(chan finished, 1), sessions: map[*session]struct{}{}}).session("", "a", 443, true)
+		h := newHTTP2(s)
+		fields := []hpack.HeaderField{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"}}
+		if c.hosts[0] != "" {
+			fields = append(fields, hpack.HeaderField{Name: ":authority", Value: c.hosts[0]})
+		}
+		fields = append(fields, hpack.HeaderField{Name: ":path", Value: "/"})
+		for _, name := range c.hosts[1:] {
+			fields = append(fields, hpack.HeaderField{Name: "host", Value: name})
+		}
+		h.requestFields(1, fields, time.Now())
+		head := h.streams[1].head
+		if string(head) != "GET / HTTP/2.0\r\n"+c.want+"\r\n" {
+			t.Errorf("%q: %q", c.hosts, head)
+		}
+		if len(c.hosts) > 1 && c.hosts[0] != "" && c.hosts[0] != c.hosts[len(c.hosts)-1] {
+			if again := requestFieldsOf(head, "https", func(note string) { t.Error(note) }); !slices.Equal(again, fields) {
+				t.Errorf("%q is sent again as %v", c.hosts, again)
+			}
+		}
 	}
 }
