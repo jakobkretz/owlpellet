@@ -2,6 +2,11 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
+## Unreleased
+
+- Security: a user name and password in the address of the proxy were sent to the target and recorded, as `Proxy-Authorization`, with requests without TLS. They were also recorded when a tunnel could not be opened or read. Now they are left out. Histories from before can still hold them.
+- The guide says how to delete a history.
+
 ## 0.2.0 - 2026-12-24
 
 - `python -m owlpellet help` and the module `owlpellet.describe` say what the installed version can do, as text for the tools of an AI agent. `docs/agents.md` shows how to build owlpellet into one.

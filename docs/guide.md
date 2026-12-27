@@ -34,6 +34,10 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - An entry is written when its exchange ends. A request that is still waiting, or a long stream, is not in the history until it has ended.
 - If the history cannot be written, for example because the disk is full, entries are lost and a line is written to the log (standard error).
 
+## Cleaning up
+
+owlpellet never deletes anything, and the history has no limit in size. Use one history for each test, with `-history` or `OWLPELLET_HISTORY`. To delete it, end the proxy, the index and all programs that read the history. Then delete the whole set of files: `history.db`, `history-index.db`, and those with `-wal` and `-shm` at the end. Without the last ones, passwords and tokens can stay behind.
+
 ## Limits
 
 - HTTP/3 (QUIC) is not supported. The proxy takes TCP connections only.
@@ -46,7 +50,8 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - If the target answers before it has taken the whole request or body, the `note` says how many bytes were sent.
 - A request whose body was cut in the record is not sent again, unless `modifications` holds a new `body`. A recorded WebSocket message cannot be repeated.
 - A repeated request (`repeat_request` or `owlpellet send`) that gets no answer within 30 seconds ends with an error that says so. The proxy itself has no such limit.
-- For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` header. Nothing else changes.
+- For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` and `Proxy-Authorization` header. Nothing else changes.
+- owlpellet asks for no user name or password. If the address of the proxy has them, as in `http://name:password@127.0.0.1:48080`, they are neither passed to the target nor recorded. One exception: after a request whose end is not clear, or a head that comes in pieces with long pauses, what follows is passed on as it is. To send `Proxy-Authorization` to a target on purpose, use `send_request`.
 - owlpellet has no list of allowed targets. It sends to whatever it is asked to.
 
 ## What it cannot test

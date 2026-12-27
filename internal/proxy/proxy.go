@@ -154,7 +154,7 @@ func (p *proxy) serve(c *net.TCPConn) {
 		method, target := requestLine(head)
 		if strings.EqualFold(method, "CONNECT") {
 			to = p.leave(to)
-			p.connect(client, target, head)
+			p.connect(client, target, withoutProxyHeaders(head))
 			return
 		}
 		host, port, out, err := origin(head)
@@ -215,7 +215,7 @@ func readHead(client peeked) (head []byte, whole bool, err error) {
 }
 
 // origin turns "GET http://host/path" into "GET /path", as the client would have sent it
-// without a proxy. Nothing else in the head changes, except that Proxy-Connection goes.
+// without a proxy. Nothing else in the head changes, except that what is for the proxy goes.
 func origin(head []byte) (host string, port int, out []byte, err error) {
 	const scheme = "http://"
 	bad := errors.New("this is a proxy: a request needs an address like http://host/path")
@@ -237,13 +237,26 @@ func origin(head []byte) (host string, port int, out []byte, err error) {
 	if rest[end] != '/' {
 		out = append(out, '/')
 	}
-	rest = rest[end:]
-	for i, line := range bytes.SplitAfter(rest, []byte("\n")) {
-		if i == 0 || !bytes.HasPrefix(bytes.ToLower(line), []byte("proxy-connection:")) {
+	return host, port, append(out, withoutProxyHeaders(rest[end:])...), nil
+}
+
+// withoutProxyHeaders leaves out the headers a client means for this proxy. The credentials
+// among them must reach neither the target nor the history.
+func withoutProxyHeaders(head []byte) []byte {
+	out := make([]byte, 0, len(head))
+	dropped := false
+	for i, line := range bytes.SplitAfter(head, []byte("\n")) {
+		// A line that starts with a space belongs to the header before it.
+		follows := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+		if i == 0 || !follows {
+			name := bytes.ToLower(line)
+			dropped = i > 0 && (bytes.HasPrefix(name, []byte("proxy-connection:")) || bytes.HasPrefix(name, []byte("proxy-authorization:")))
+		}
+		if !dropped {
 			out = append(out, line...)
 		}
 	}
-	return host, port, out, nil
+	return out
 }
 
 func splitAddress(address string, port int) (string, int, error) {
