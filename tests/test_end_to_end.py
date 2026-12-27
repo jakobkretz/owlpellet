@@ -47,9 +47,13 @@ class _Shop(BaseHTTPRequestHandler):
         pass
 
 
+class _ShopServer(ThreadingHTTPServer):
+    request_queue_size = 64  # with the usual 5, macOS refuses some of many at once
+
+
 @pytest.fixture(scope="module")
 def shop() -> Iterator[int]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Shop)
+    server = _ShopServer(("127.0.0.1", 0), _Shop)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server.server_address[1]
     server.shutdown()
