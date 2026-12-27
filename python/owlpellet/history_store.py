@@ -338,7 +338,9 @@ class HistoryStore:
         hits, others, indexed = self._db.execute(
             "SELECT (SELECT count(*) FROM search.words WHERE words MATCH ?), "  # noqa: S608  # nosec B608
             "(SELECT count(*) FROM search.unsearchable) + "
-            f"(SELECT ifnull(max(id), 0) FROM exchanges) - {_INDEXED}, {_INDEXED}",
+            f"(SELECT ifnull(max(id), 0) FROM exchanges) - {_INDEXED}, "
+            # The ids of a history can begin at any number.
+            f"{_INDEXED} - (SELECT ifnull(min(id), 1) - 1 FROM exchanges)",
             (condition.words,),
         ).fetchone()
         if hits > indexed / 4:

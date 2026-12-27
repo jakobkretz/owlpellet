@@ -43,9 +43,10 @@ func main() {
 	history := flag.String("history", "", "SQLite file for the recorded traffic (default ~/.owlpellet/history.db)")
 	folder := flag.String("ca", "", "folder with ca.crt and ca.key, made when they are missing (default ~/.owlpellet)")
 	upstream := flag.String("upstream", "", "host:port of an HTTP proxy that is the way out")
+	first := flag.Int64("first-id", 1, "lowest id that a new entry of the history gets")
 	version := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
-	if flag.NArg() > 0 {
+	if flag.NArg() > 0 || *first < 1 || *first > proxy.MaxFirstID {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -69,7 +70,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	options := proxy.Options{Listen: *listen, History: *history, Authority: *folder, Upstream: *upstream}
+	options := proxy.Options{Listen: *listen, History: *history, Authority: *folder, Upstream: *upstream, FirstID: *first}
 	if err := proxy.Run(ctx, options); err != nil {
 		log.Fatal(err)
 	}

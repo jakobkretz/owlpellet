@@ -35,6 +35,9 @@ type authority struct {
 func openAuthority(folder string) (*authority, error) {
 	certFile, keyFile := filepath.Join(folder, "ca.crt"), filepath.Join(folder, "ca.key")
 	if _, err := os.Stat(certFile); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(folder, 0o700); err != nil {
+			return nil, err
+		}
 		if err := makeAuthority(certFile, keyFile); err != nil {
 			return nil, err
 		}

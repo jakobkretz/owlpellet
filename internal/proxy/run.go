@@ -16,7 +16,12 @@ type Options struct {
 	History   string // SQLite file for the recorded traffic
 	Authority string // folder with ca.crt and ca.key, made when they are missing
 	Upstream  string // host:port of an HTTP proxy that is the way out, or nothing
+	FirstID   int64  // lowest id that a new entry gets, or 0
 }
+
+// MaxFirstID leaves room for more entries than any history has, in the 18 digits that the
+// Python side reads.
+const MaxFirstID = 1e17
 
 // Run passes traffic on until ctx ends, and then records what is still open.
 func Run(ctx context.Context, options Options) error {
@@ -31,6 +36,10 @@ func Run(ctx context.Context, options Options) error {
 	l, err := net.Listen("tcp", options.Listen)
 	if err != nil {
 		return err
+	}
+	// Not before Listen: a second start by mistake must not move the ids of the running proxy.
+	if err := startAt(out.db, options.FirstID); err != nil {
+		return fmt.Errorf("could not set the first id of the history: %w", errors.Join(err, l.Close()))
 	}
 	at := l.Addr().(*net.TCPAddr)
 	if !at.IP.IsLoopback() {

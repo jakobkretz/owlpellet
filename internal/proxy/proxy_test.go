@@ -483,6 +483,7 @@ func TestStopRecordsWhatIsOpen(t *testing.T) {
 
 func TestCertificatesAreTrustedWithTheAuthority(t *testing.T) {
 	folder := t.TempDir()
+	folder = filepath.Join(folder, "made", "too")
 	first, err := openAuthority(folder)
 	if err != nil {
 		t.Fatal(err)

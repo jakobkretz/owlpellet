@@ -96,6 +96,7 @@ export OWLPELLET_AGENT=scanner-1
 - Tools outside of the sandbox that use `python -m owlpellet serve` give `agent` and `repeats` with each call `replay`. Both can be left out.
 - An agent that checks the work of another one looks at the entry, repeats it with `repeat_request`, and names both ids in its report.
 - `agent` is a label, not a proof: in one sandbox each agent can use the name of another, and can change the history. Keep evidence that has to hold outside of the sandbox.
+- A test that continues with a new history needs new ids, or an old id in a finding names another request. Start the proxy with `-first-id 1000000`, then `2000000`, and so on.
 - Findings, severity and approvals are not part of owlpellet. Let your findings name the ids of the entries.
 
 ## The check

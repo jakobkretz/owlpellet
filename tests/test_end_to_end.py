@@ -318,6 +318,52 @@ def test_a_restarted_proxy_continues_the_history(
     assert paths == ["/one", "/two"]
 
 
+def test_ids_begin_where_they_are_told_to_and_never_go_back(
+    tmp_path: Path, program: Path, shop: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two histories of one test must not have the same ids."""
+    for number, (options, new) in enumerate(
+        [
+            (["-first-id", "1000000"], "1000000"),
+            (["-first-id", "1000000"], "1000001"),
+            (["-first-id", "5"], "1000002"),
+            ([], "1000003"),
+            (["-first-id", "2000000"], "2000000"),
+        ],
+        start=1,
+    ):
+        with running_proxy(tmp_path, program, "", *options) as proxy:
+            _use(monkeypatch, proxy)
+            _browse(proxy, shop, f"/run/{number}")
+            _recorded(number)
+            assert owlpellet.list_requests().rows[0].request.id == new
+    assert owlpellet.list_requests("path:/run/ id>=1000000").total == 5
+    with pytest.raises(owlpellet.ProxyError, match="not found"):
+        owlpellet.view_request(1)
+
+
+def test_a_second_start_does_not_move_the_ids(
+    tmp_path: Path, program: Path, shop: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with running_proxy(tmp_path, program) as proxy:
+        _use(monkeypatch, proxy)
+        command = [str(program), "-listen", f"127.0.0.1:{proxy.port}", "-first-id", "1000000"]
+        command += ["-history", str(proxy.history), "-ca", str(tmp_path / "ca")]
+        done = subprocess.run(command, capture_output=True, check=False, timeout=20)  # noqa: S603
+        assert done.returncode == 1
+        _browse(proxy, shop, "/run/1")
+        _recorded(1)
+        assert owlpellet.list_requests().rows[0].request.id == "1"
+
+
+@pytest.mark.parametrize("first", ["0", "-5", "1000000000000000000"])
+def test_an_impossible_first_id_is_refused(tmp_path: Path, program: Path, first: str) -> None:
+    command = [str(program), "-first-id", first, "-history", str(tmp_path / "history.db")]
+    done = subprocess.run(command, capture_output=True, check=False, timeout=20)  # noqa: S603
+    assert done.returncode == 2
+    assert not list(tmp_path.iterdir())
+
+
 def test_everything_goes_through_the_upstream_proxy(
     tmp_path: Path, program: Path, shop: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
