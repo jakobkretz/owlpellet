@@ -96,11 +96,13 @@ SAMPLES = {
     "params": {"id": "2"},
     "headers": {"Authorization": None, "X-New": "1"},
     "body": "a=2",
+    "json": {"role": "admin"},
+    "json_remove": ["role"],
     "cookies": {"sid": None},
 }
 RAW = (
     b"POST /a?id=1 HTTP/1.1\r\nHost: shop.test\r\nAuthorization: x\r\n"
-    b"Cookie: sid=1\r\nContent-Length: 3\r\n\r\na=1"
+    b'Cookie: sid=1\r\nContent-Length: 15\r\n\r\n{"role":"user"}'
 )
 INFO = RequestInfo(
     "1", "shop.test", 443, "POST", "/a", "id=1", is_tls=True, created_at=datetime.now(UTC)

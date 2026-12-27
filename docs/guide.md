@@ -192,12 +192,15 @@ The environment says where things are:
 
 ### `repeat_request`
 
-`modifications` can have `method`, `url`, `params` (query keys to add, change or remove), `headers`, `body` and `cookies`. Each one replaces only what it names.
+`modifications` can have `method`, `url`, `params` (query keys to add, change or remove), `headers`, `body`, `json`, `json_remove` and `cookies`. Each one replaces only what it names.
 
 - Everything that is not named is sent unchanged, including odd headers, line endings and encodings.
 - `None` as a value in `params`, `headers` or `cookies` removes that entry. This sends a request without its login: `{"headers": {"Authorization": None}, "cookies": {"session": None}}`.
 - Another `method` leaves the body and its headers as they are. To turn a POST into a GET without a body, use `{"method": "GET", "body": ""}`.
 - A list as a value in `params` gives the parameter once for each entry. `body` is text or `bytes`.
+- `json` sets single values in a JSON body and leaves every other byte of it alone: `{"json": {"user.id": 2, "items.0.price": 1}}`. Lists count from 0, and the next free number adds an entry. An object gets what it does not have yet. Here `None` is the value `null`; to remove something, name it in `json_remove`: `["user.role"]`.
+- A path with dots in a key is written as a JSON pointer: `/user.name/id`. If a key is there twice, both are changed.
+- A body that is compressed or no JSON gives an error. Give a whole new `body` then. With `body` and `json` together, `json` changes the new body.
 - Changed `cookies` go into one `Cookie` header, also when the recorded request had several.
 - A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding` or removes `Content-Length`, for example to test for request smuggling. An empty body gets `Content-Length: 0` with POST, PUT and PATCH, because some servers answer 411 without it, and no length with other methods.
 - A new host in `url` also sets `Host`, unless `headers` gives or removes it.

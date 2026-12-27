@@ -301,8 +301,31 @@ def test_a_removed_header_stays_away_when_values_are_filled_in() -> None:
     assert {name.lower() for name in filled.request.headers} == {"cookie", "x-two"}
 
 
+def test_json_values_change_with_the_length() -> None:
+    head = b"POST / HTTP/1.1\r\nHost: t\r\n"
+    raw = head + b'Content-Length: 18\r\n\r\n{"id": 1, "x":\xff\x00 }'
+    with pytest.raises(ProxyError, match="not JSON"):
+        _sent(raw, json={"id": 2})
+    raw = head + b'Content-Length: 19\r\n\r\n{"id": 1, "x":"\xff"}'
+    assert _sent(raw, json={"id": 10}) == head + b'Content-Length: 19\r\n\r\n{"id": 10, "x":"\xff"}'
+    assert _sent(raw, json_remove=["id"]) == head + b'Content-Length: 9\r\n\r\n{"x":"\xff"}'
+    assert _sent(raw, json_remove=["other"]) == raw
+    both = _sent(raw, body='{"a": {"b": 1}}', json={"a.c": 2}, json_remove=["a.b"])
+    assert both.endswith(b'\r\n\r\n{"a": {"c": 2}}')
+    chunked = b'POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{"a":1}\r\n0\r\n\r\n'
+    assert _sent(chunked, json={"a": 2}).endswith(b'\r\nContent-Length: 7\r\n\r\n{"a":2}')
+
+
+@pytest.mark.parametrize("change", [{"json": "id"}, {"json": [1]}, {"json_remove": "id"}])
+def test_json_changes_of_the_wrong_kind_are_an_error(change: dict[str, Any]) -> None:
+    with pytest.raises(ProxyError, match="has to"):
+        _sent(b"POST / HTTP/1.1\r\n\r\n{}", **change)
+
+
 def test_a_misspelled_change_is_an_error_not_an_unchanged_request() -> None:
-    with pytest.raises(ProxyError, match=r"'header'.*url, params, headers, body, cookies"):
+    with pytest.raises(
+        ProxyError, match=r"'header'.*url, params, headers, body, json, json_remove, cookies"
+    ):
         modified(_INFO, _RAW, {"header": {"A": "b"}})
     with pytest.raises(ProxyError, match="empty"):
         modified(_INFO, b"", {})

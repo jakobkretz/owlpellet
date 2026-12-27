@@ -6,6 +6,7 @@ Notable changes to owlpellet. While the version starts with 0, any version may c
 
 - Security: a user name and password in the address of the proxy were sent to the target and recorded, as `Proxy-Authorization`, with requests without TLS. They were also recorded when a tunnel could not be opened or read. Now they are left out. Histories from before can still hold them.
 - The guide says how to delete a history.
+- `repeat_request` can set single values in a JSON body with `json` and remove them with `json_remove`. The rest of the body stays byte for byte.
 
 ## 0.2.0 - 2026-12-24
 
