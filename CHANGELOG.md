@@ -2,6 +2,11 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
+## Unreleased
+
+- `-first-id` sets the lowest id of new entries, so that several histories of one test have different ids.
+- The folder of `-ca` is made when it is missing. Before, the proxy ended with an error.
+
 ## 0.3.0 - 2026-12-27
 
 - Several agents can share one history. An agent gives its name in the address of the proxy, as in `http://scanner-1:x@127.0.0.1:48080`, or in `OWLPELLET_AGENT`. Requests have `agent` and `repeats`, the id of the request they were made from, and the search knows both fields. `repeat_request`, `send_request`, `owlpellet send` and the call `replay` take them. Older histories work as they are. Update the program and the Python package together, and the host together with the sandbox: older parts do not know the new fields.

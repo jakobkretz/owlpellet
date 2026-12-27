@@ -146,6 +146,27 @@ func openHistory(path string) (*sql.DB, error) {
 	return db, nil
 }
 
+// startAt makes the next entry get at least this id. It never goes back, so a proxy that is
+// started again with the same options goes on where it was.
+func startAt(db *sql.DB, first int64) error {
+	if first <= 1 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // does nothing after the commit
+	// SQLite keeps the last id of a table with AUTOINCREMENT here, and has no row before the first.
+	if _, err = tx.Exec("INSERT INTO sqlite_sequence (name, seq) SELECT 'exchanges', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'exchanges')"); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'exchanges'", first-1); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func openRecorder(path string) (*recorder, error) {
 	db, err := openHistory(path)
 	if err != nil {

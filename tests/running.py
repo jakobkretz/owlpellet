@@ -81,16 +81,18 @@ def free_port() -> int:
 
 
 @contextmanager
-def running_proxy(folder: Path, program: Path, upstream: str = "") -> Iterator[Running]:
+def running_proxy(
+    folder: Path, program: Path, upstream: str = "", *options: str
+) -> Iterator[Running]:
     folder.mkdir(exist_ok=True)
     proxy = Running(folder, program, free_port(), upstream)
-    (folder / "ca").mkdir()
     with (folder / "proxy.log").open("wb") as log:
         process = subprocess.Popen(  # noqa: S603
             [
                 *(str(program), "-listen", f"127.0.0.1:{proxy.port}"),
                 *("-history", str(proxy.history), "-ca", str(folder / "ca")),
                 *(("-upstream", upstream) if upstream else ()),
+                *options,
             ],
             stdout=log,
             stderr=log,

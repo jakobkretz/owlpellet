@@ -12,15 +12,16 @@
 ## Running the proxy
 
 ```
-owlpellet [-history FILE] [-ca FOLDER] [-listen 127.0.0.1:48080] [-upstream HOST:PORT]
+owlpellet [-history FILE] [-ca FOLDER] [-listen 127.0.0.1:48080] [-upstream HOST:PORT] [-first-id N]
 owlpellet send -target HOST:PORT [-tls] [-history FILE] < REQUEST
 owlpellet -version
 ```
 
 - `-history` is the SQLite file, `~/.owlpellet/history.db` by default. It is made when it is missing. The folder of another file has to be there.
-- `-ca` is the folder with `ca.crt` and `ca.key`, `~/.owlpellet` by default. Both are made when they are missing.
+- `-ca` is the folder with `ca.crt` and `ca.key`, `~/.owlpellet` by default. The folder and both files are made when they are missing.
 - `-listen` with an address that other computers reach makes an open proxy: whoever reaches it can send requests from this computer. The proxy has no login. It logs a warning.
 - `-upstream` is an HTTP proxy that all connections go out through.
+- `-first-id` is the lowest id that a new entry gets, 1 by default. Give each history of one test a range of its own, such as 1000000 for the second. Then an id from an earlier history is not found, where it would otherwise name another request. Ids never go back, so a proxy started again with the same option continues.
 - `send` sends exactly the bytes of its input, valid HTTP or not, records the exchange and prints the outcome as JSON. `owlpellet send -h` lists its other options.
 
 When a target cannot be reached, the client gets status 502 and one line of text that starts with `owlpellet:` and names the reason. In the history such a request has no response.

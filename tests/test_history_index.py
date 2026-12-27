@@ -189,6 +189,18 @@ def test_only_what_can_match_is_read(stores: tuple[HistoryStore, HistoryStore]) 
     assert read == []
 
 
+def test_a_common_word_is_not_looked_up_when_ids_begin_high(
+    stores: tuple[HistoryStore, HistoryStore],
+) -> None:
+    indexed, _ = stores
+    indexed._db.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('exchanges', 999999)")
+    for entry in _entries(40):
+        indexed.record(replace(entry, raw=b"GET / HTTP/1.1\r\nX: everywhere\r\n\r\n"))
+    _index(indexed)
+    condition = compile_filter("everywhere")
+    assert indexed._narrowed(condition) == ([condition.sql], list(condition.values), False)
+
+
 def test_an_index_that_is_not_ready_or_broken_is_not_used(
     stores: tuple[HistoryStore, HistoryStore],
 ) -> None:
