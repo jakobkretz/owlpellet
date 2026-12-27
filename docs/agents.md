@@ -4,6 +4,15 @@ This page is for people whose AI agent should search and repeat recorded traffic
 
 [amberowl](https://github.com/jakobkretz/amberowl), an agent for penetration tests, uses owlpellet this way: the proxy runs in a sandbox, the tools run outside of it.
 
+## The way there
+
+1. [Use one version everywhere](#1-use-one-version-everywhere)
+2. [Start it](#2-start-it), with its certificate, in the sandbox
+3. [Take the descriptions from the package](#3-take-the-descriptions-from-the-package)
+4. [Check what is sent](#4-check-what-is-sent-not-what-was-asked-for)
+5. [Call it from outside of the sandbox](#5-call-it-from-outside-of-the-sandbox), if your tools run there
+6. Give [several agents](#several-agents) their names, add [the check](#the-check) for updates, and [save the evidence](#at-the-end-of-a-test)
+
 ## What updates itself
 
 | New in owlpellet | What you do after the update |
@@ -13,7 +22,60 @@ This page is for people whose AI agent should search and repeat recorded traffic
 | A modification of `repeat_request` | Add one sample to a test, see [The check](#the-check) |
 | Something that needs a tool of its own | Write the tool. What it may do is your decision |
 
-## 1. Take the descriptions from the package
+## 1. Use one version everywhere
+
+The host and the sandbox have to use the same version. Both parts come from one git tag:
+
+```bash
+# On the host
+pip install "owlpellet @ git+https://github.com/jakobkretz/owlpellet.git@v0.4.0"
+```
+
+```dockerfile
+# In the image: the proxy and the Python package out of the same Go module
+ARG OWLPELLET_VERSION=v0.4.0
+RUN mkdir -p /python \
+ && go install "github.com/jakobkretz/owlpellet/cmd/owlpellet@$OWLPELLET_VERSION" \
+ && cp -r "$(go env GOMODCACHE)/github.com/jakobkretz/owlpellet@$OWLPELLET_VERSION/python/owlpellet" /python/
+```
+
+Building needs Go 1.27.5 or newer. Copy the program (`/go/bin/owlpellet`) and `/python` into the final image, and name `/python` in `PYTHONPATH`. The image needs Python 3.12 or newer, and `openssl` if very old TLS servers are to be reached. Let a test compare the version in your lock file with the one in the Dockerfile; `owlpellet -version` shows the one in the image. A small script can raise them together with the tag of your image. The script must not touch the samples.
+
+An update is then:
+
+1. Read the changelog.
+2. Run the script with the new version.
+3. Run the tests. A new modification stops here until it has a sample.
+4. Build the image and let the agent repeat one request in it.
+
+## 2. Start it
+
+In the sandbox, before the first agent begins:
+
+```bash
+owlpellet -history /data/history.db -ca /data/ca &
+export OWLPELLET_HISTORY=/data/history.db
+python3 -m owlpellet index &
+```
+
+1. **The proxy.** It reads no `OWLPELLET_` variable, so give it its options. The folder of `-history` has to be there. Start it again if it ever ends: the history goes on where it was.
+2. **The Python side** finds the history through `OWLPELLET_HISTORY`. With another `-listen` than `127.0.0.1:48080`, set `OWLPELLET_ADDRESS` too, and with `-upstream` also `OWLPELLET_UPSTREAM`. [The guide](guide.md#python-functions) lists all variables.
+3. **The index** is optional and makes searches in long histories fast. Start it again if it ends, for example because the folder of the history was not there yet.
+4. **The proxy variables**, for each program of an agent, see [Several agents](#several-agents). Programs that ignore them leave no entry. If the sandbox has no other way out, you notice.
+5. **The certificate.** `ca.crt` is made at the first start. Until a program trusts it, its HTTPS requests fail, and nothing in the history says why. Many programs take the file from a variable:
+
+```bash
+export SSL_CERT_FILE=/data/ca/ca.crt CURL_CA_BUNDLE=/data/ca/ca.crt
+export REQUESTS_CA_BUNDLE=/data/ca/ca.crt NODE_EXTRA_CA_CERTS=/data/ca/ca.crt
+```
+
+Browsers need it in their own store. Never put `ca.key` into an image that you publish.
+
+All programs that read the history run as the user of the proxy, because only this user may open the file.
+
+Then try it: send one request with `curl`, without `-k`, and look for it with `list_requests()`.
+
+## 3. Take the descriptions from the package
 
 An agent knows only what its tools say. The texts in `owlpellet.describe` are made from the code and are always those of the installed version. They are plain text and the same on every call, so they do not disturb prompt caching.
 
@@ -47,7 +109,7 @@ For scripts that the agent writes, one sentence in the prompt is enough:
 
 The command answers for the version in the sandbox, so it is right even when that is another version than outside.
 
-## 2. Check what is sent, not what was asked for
+## 4. Check what is sent, not what was asked for
 
 owlpellet sends whatever it is told to. It knows no permitted targets, no secrets and no approvals. For a tool of an agent, do the steps by hand instead of calling `repeat_request`:
 
@@ -75,12 +137,73 @@ def repeat(request_id, modifications, agent=None):
 ```
 
 - Check `draft.target` and `draft.request`, never the `modifications`. They are what is really sent.
-- A `Host` header can name another host than the target. Decide whether you allow that.
+- A `Host` header can name another host than the target, and a request can have several. `draft.request.headers` shows only the last one, while HTTP/2 sends the first as its authority. Look at all of them in `draft.request.lines`, and decide whether you allow that.
 - Headers can change what a request does, for example `X-HTTP-Method-Override: DELETE`. Give them to your check too.
 - A recorded request carries its cookies and tokens along when `url` names another host. Ask before that happens.
-- If the agent must not see secrets, let it write placeholders and fill them in with `draft.filled(...)` after the check. Pass the pattern of the placeholders to `modified(..., placeholders=...)`, and mask the answer with `response_summary(raw, mask=...)`.
+- If the agent must not see secrets, let it write placeholders and fill them in with `draft.filled(...)` after the check. Pass the pattern of the placeholders to `modified(..., placeholders=...)`, and mask the answer with `response_summary(raw, mask=...)`. That masks the body only: mask the headers yourself, and also what `view_request` and the search return.
+- When no answer came, the outcome has `ok` False and says why. `ProxyError` means that the call was refused or the sender failed.
 
 Scripts that import owlpellet, or that use `curl`, do not pass this check. Only the network can hold them: let the sandbox reach nothing but the permitted targets.
+
+## 5. Call it from outside of the sandbox
+
+`repeat` above needs the program and the history beside it. If your tools run outside, start `python3 -m owlpellet serve` in the sandbox and talk to it over its input and output:
+
+```python
+# sandbox.py
+import base64
+import json
+import subprocess
+from dataclasses import asdict
+from datetime import datetime
+
+from owlpellet.backend import Exchange, ProxyError, RequestInfo
+
+
+class Sandbox:
+    def __init__(self, command):
+        self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def call(self, method, seconds=60, **arguments):
+        asked = {"id": 1, "method": method, "arguments": arguments, "seconds": seconds}
+        self._process.stdin.write(json.dumps(asked).encode() + b"\n")
+        self._process.stdin.flush()
+        self._process.stdout.readline()  # an empty line: the call has begun
+        answer = self._process.stdout.readline()
+        if not answer:
+            raise ProxyError("The call took too long. Start the process again")
+        found = json.loads(answer)
+        if "error" in found:
+            raise ProxyError(found["error"])
+        return found["result"]
+
+    def view_request(self, request_id):
+        found = self.call("get_exchange", request_id=request_id)
+        if found is None:
+            raise ProxyError(f"Request {request_id} not found")
+        info = found["request"]
+        info["created_at"] = datetime.fromisoformat(info["created_at"])
+        raw = [
+            found[name] and base64.b64decode(found[name])
+            for name in ("request_raw", "response_raw")
+        ]
+        return Exchange(RequestInfo(**info), *raw, found["note"])
+
+    def send(self, draft, **origin):
+        raw = base64.b64encode(draft.request.encode()).decode()
+        return self.call("replay", seconds=160, raw=raw, target=asdict(draft.target), **origin)
+
+
+# sandbox = Sandbox(["docker", "exec", "-i", NAME, "python3", "-m", "owlpellet", "serve"])
+# sandbox.call("wait")  # until the proxy listens
+```
+
+`modified` and your check then run outside, where no agent can change them. In `repeat`, use `sandbox.view_request(request_id)` and `sandbox.send(draft, agent=agent, repeats=request_id)`.
+
+- One process answers one call after the other. Start several for calls at the same time.
+- A call that takes longer than `seconds`, a whole number, ends the process. `replay` can take up to 150 seconds with a slow target.
+- `docker exec` starts a new environment. Give it `OWLPELLET_HISTORY` and the other variables, or set them in the image.
+- [The guide](guide.md#calls-from-another-program) lists all calls.
 
 ## Several agents
 
@@ -94,9 +217,8 @@ export OWLPELLET_AGENT=scanner-1
 - Some programs read `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` instead. Set them to the same address.
 - Check that no profile of the shell sets the variables again without the name.
 - Tools outside of the sandbox that use `python -m owlpellet serve` give `agent` and `repeats` with each call `replay`. Both can be left out.
-- An agent that checks the work of another one looks at the entry, repeats it with `repeat_request`, and names both ids in its report.
+- An agent that checks the work of another one looks at the entry, repeats it with your tool for that, and names both ids in its report.
 - `agent` is a label, not a proof: in one sandbox each agent can use the name of another, and can change the history. Keep evidence that has to hold outside of the sandbox.
-- A test that continues with a new history needs new ids, or an old id in a finding names another request. Start the proxy with `-first-id 1000000`, then `2000000`, and so on.
 - Findings, severity and approvals are not part of owlpellet. Let your findings name the ids of the entries.
 
 ## The check
@@ -148,31 +270,13 @@ In your project, go one step further: call your real tool with each sample, catc
 
 A test cannot notice when a known modification gets another meaning. The [changelog](../CHANGELOG.md) says so, so read it at each update.
 
-## 3. Use one version everywhere
+## At the end of a test
 
-The host and the sandbox have to use the same version. Both parts come from one git tag:
+The history is usually deleted with the sandbox. An id in a finding then names nothing.
 
-```bash
-# On the host
-pip install "owlpellet @ git+https://github.com/jakobkretz/owlpellet.git@v0.4.0"
-```
-
-```dockerfile
-# In the image: the proxy and the Python package out of the same Go module
-ARG OWLPELLET_VERSION=v0.4.0
-RUN mkdir -p /python \
- && go install "github.com/jakobkretz/owlpellet/cmd/owlpellet@$OWLPELLET_VERSION" \
- && cp -r "$(go env GOMODCACHE)/github.com/jakobkretz/owlpellet@$OWLPELLET_VERSION/python/owlpellet" /python/
-```
-
-Copy `/python` into the final image and name it in `PYTHONPATH`. Let a test compare the two versions, and a small script raise them together with the lock file and the tag of your image. The script must not touch the samples.
-
-An update is then:
-
-1. Read the changelog.
-2. Run the script with the new version.
-3. Run the tests. A new modification stops here until it has a sample.
-4. Build the image and let the agent repeat one request in it.
+- When a finding is made, save the entries it names (`view_request`), outside of the sandbox. Mask passwords, cookies and tokens before you save, in the head and in the body.
+- An entry is written when its exchange ends. End the proxy with SIGTERM: it writes what is still open, for up to 10 seconds.
+- A test that continues with a new history needs new ids, or an old id in a finding names another request. Start the proxy with `-first-id 1000000`, then `2000000`, and so on.
 
 ## Recorded traffic is not to be trusted
 

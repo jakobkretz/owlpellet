@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import re
 import socket
 import sqlite3
 import subprocess
@@ -20,6 +21,7 @@ import pytest
 
 import owlpellet
 from owlpellet import api
+from owlpellet.message import modified
 from tests.running import ROOT, Running, ask, free_port, running_proxy
 
 
@@ -405,6 +407,37 @@ def test_nothing_is_sent_to_the_proxy_itself(proxy: Running) -> None:
     sent = owlpellet.send_request(raw, host="127.0.0.1", port=proxy.port, is_tls=False)
     assert not sent.ok
     assert sent.error
+
+
+def test_the_client_in_the_guide_for_agents_works(
+    proxy: Running, shop: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The code others copy: look at a request outside, change it there, send it inside."""
+    _browse(proxy, shop, "/run/1")
+    _recorded(1)
+    text = (ROOT / "docs" / "agents.md").read_text(encoding="utf-8")
+    (code,) = re.findall(r"```python\n(# sandbox\.py.*?)```", text, re.DOTALL)
+    names: dict[str, Any] = {}
+    exec(compile(code, "agents.md", "exec"), names)  # noqa: S102
+    serve = proxy.start("serve")
+    with serve:
+        with monkeypatch.context() as patched:
+            patched.setattr(subprocess, "Popen", lambda *_, **__: serve)
+            sandbox = names["Sandbox"]([])
+        sandbox.call("wait")
+        seen = sandbox.view_request("1")
+        draft = modified(seen.request, seen.request_raw, {"headers": {"X-New": "1"}})
+        sent = sandbox.send(draft, agent="scanner-1", repeats="1")
+        assert sent["ok"]
+        again = sandbox.view_request(sent["request_id"])
+        assert again.request_raw == draft.request.encode()
+        assert (again.request.agent, again.request.repeats) == ("scanner-1", "1")
+        with pytest.raises(owlpellet.ProxyError, match="999 not found"):
+            sandbox.view_request("999")
+        with pytest.raises(owlpellet.ProxyError, match="Try: status=1"):
+            sandbox.call("list_requests", filter_="statuss=1")
+        assert serve.stdin is not None
+        serve.stdin.close()
 
 
 def test_a_missing_sender_is_named(monkeypatch: pytest.MonkeyPatch) -> None:

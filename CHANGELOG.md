@@ -2,6 +2,10 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
+## Unreleased
+
+- `docs/agents.md` shows the whole way from the installation to saved evidence, with a small client for tools outside of the sandbox. The guide lists all calls of `python -m owlpellet serve`.
+
 ## 0.4.0 - 2026-12-27
 
 - `-first-id` sets the lowest id of new entries, so that several histories of one test have different ids.
