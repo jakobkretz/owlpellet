@@ -28,6 +28,7 @@ _RAW = (
     b"POST /api/orders?id=1 HTTP/1.1\r\nhOsT: shop.test\r\nCookie: sid=1; lang=en\r\n"
     b"X-Two:a\r\nX-Two:  b \r\nContent-Length: 3\r\n\r\na=1"
 )
+_FORM_HEAD = b"POST /a?id=1 HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\n"
 
 
 def _sent(raw: bytes = _RAW, info: RequestInfo = _INFO, **changes: Any) -> bytes:
@@ -322,9 +323,67 @@ def test_json_changes_of_the_wrong_kind_are_an_error(change: dict[str, Any]) -> 
         _sent(b"POST / HTTP/1.1\r\n\r\n{}", **change)
 
 
+@pytest.mark.parametrize(
+    ("body", "form", "changed"),
+    [
+        (b"id=1&b=a%20b&x&id=9", {"id": 2, "new": "a&b"}, b"id=2&b=a%20b&x&new=a%26b"),
+        (b"user%5Bid%5D=1&b=2", {"user[id]": "3"}, b"user%5Bid%5D=3&b=2"),
+        (b"id=1&b=2", {"id": ["3", "4"]}, b"id=3&id=4&b=2"),
+        (b"id=1&b=2", {"id": None}, b"b=2"),
+        (b"id=1", {"id": None}, b""),
+        (b"", {"id": 1}, b"id=1"),
+        (b"a=\xff&id=1", {"id": "\u00e4"}, b"a=\xff&id=%C3%A4"),
+        (b"[0].Id=1", {"[0].Id": 2}, b"%5B0%5D.Id=2"),
+    ],
+)
+def test_fields_of_a_form_change_in_place(
+    body: bytes, form: dict[str, Any], changed: bytes
+) -> None:
+    raw = _FORM_HEAD + b"Content-Length: %d\r\n\r\n" % len(body) + body
+    assert _sent(raw, form=form) == (
+        _FORM_HEAD + b"Content-Length: %d\r\n\r\n" % len(changed) + changed
+    )
+    assert _sent(raw, form={"other": None}) == _sent(raw, form={}) == raw
+
+
+def test_a_form_together_with_other_changes() -> None:
+    chunked = _FORM_HEAD + b"Transfer-Encoding: chunked\r\n\r\n4\r\nid=1\r\n0\r\n\r\n"
+    assert _sent(chunked, form={"id": 20}) == _FORM_HEAD + b"Content-Length: 5\r\n\r\nid=20"
+    raw = _FORM_HEAD + b"\r\nid=1"
+    assert _sent(raw, body="b=1", form={"b": 2}).endswith(b"\r\n\r\nb=2")
+    assert _sent(raw, params={"id": 3}, form={"id": 2}).startswith(b"POST /a?id=3 ")
+    assert _sent(raw, form={"id": 2}, headers={"Content-Length": "99"}).endswith(b" 99\r\n\r\nid=2")
+    typed = {"content-type": "application/x-www-form-urlencoded; charset=utf-8"}
+    assert _sent(b"POST / HTTP/1.1\r\n\r\n", headers=typed, form={"a": 1}).endswith(b"\r\n\r\na=1")
+
+
+@pytest.mark.parametrize(
+    ("raw", "problem"),
+    [
+        (_FORM_HEAD + b'\r\n {"id": 1}', "body is JSON.*Use json"),
+        (_RAW, "x-www-form-urlencoded, and here it is missing.*headers too"),
+        (b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\n\r\n", "multipart"),
+        (
+            b"POST / HTTP/1.1\r\nContent-Type: a\xff\r\n\r\n[1]",
+            "here it is a\N{REPLACEMENT CHARACTER}",
+        ),
+    ],
+)
+def test_form_does_not_spoil_another_body(raw: bytes, problem: str) -> None:
+    with pytest.raises(ProxyError, match=problem):
+        _sent(raw, form={"id": "2"})
+
+
+@pytest.mark.parametrize("fields", ["id=2", [["id", 2]], {"user": {"id": 2}}])
+def test_fields_of_the_wrong_kind_are_an_error(fields: Any) -> None:
+    for change in ({"params": fields}, {"form": fields}):
+        with pytest.raises(ProxyError, match="hold names and values"):
+            _sent(_FORM_HEAD + b"\r\nid=1", **change)
+
+
 def test_a_misspelled_change_is_an_error_not_an_unchanged_request() -> None:
     with pytest.raises(
-        ProxyError, match=r"'header'.*url, params, headers, body, json, json_remove, cookies"
+        ProxyError, match=r"'header'.*url, params, headers, body, form, json, json_remove, cookies"
     ):
         modified(_INFO, _RAW, {"header": {"A": "b"}})
     with pytest.raises(ProxyError, match="empty"):
@@ -414,4 +473,7 @@ def test_a_placeholder_in_a_parameter_is_not_encoded() -> None:
     changes = {"params": {"t": "{{key}} b"}}
     kept = modified(_INFO, _RAW, changes, placeholders=re.compile(r"\{\{\w+\}\}"))
     assert kept.url.endswith("t={{key}}+b")
+    form = {"form": changes["params"]}
+    kept = modified(_INFO, _FORM_HEAD + b"\r\n", form, placeholders=re.compile(r"\{\{\w+\}\}"))
+    assert kept.request.body == "t={{key}}+b"
     assert modified(_INFO, _RAW, changes).url.endswith("t=%7B%7Bkey%7D%7D+b")

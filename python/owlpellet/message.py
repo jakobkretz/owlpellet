@@ -30,17 +30,21 @@ if TYPE_CHECKING:
 MODIFICATIONS = {
     "method": "another method, such as PUT. The body stays as it is",
     "url": "another absolute URL. A new host also sets the Host header, unless headers names Host",
-    "params": "query parameters to set, by name. A list gives the parameter once for each "
-    "value, None removes it",
+    "params": "query parameters to set in the address, by name. A list gives the parameter once "
+    "for each value, None removes it. A field of the body is changed with form or json",
     "headers": "headers to set, by name. None removes the header",
     "body": "the whole new body. Content-Length is measured, unless headers names Content-Length "
     'or sets Transfer-Encoding. "" sends no body',
+    "form": "fields to set in a form body (application/x-www-form-urlencoded), by name. A list "
+    "gives the field once for each value, None removes it. The rest of the body stays byte for "
+    "byte. A multipart body needs a whole new body",
     "json": 'values to set in a JSON body, by path: {"user.id": 2, "items.0.price": 1}. Lists '
     "count from 0, the next free number adds an entry. None sets null. The rest of the body "
     "stays byte for byte. A path that starts with / is a JSON pointer, for keys with a dot",
     "json_remove": 'a list of paths to remove from a JSON body: ["user.role"]',
     "cookies": "cookies to set, by name. The others stay, None removes the cookie",
 }
+_FORM = "application/x-www-form-urlencoded"
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
 # Without a length, some servers answer these with 411 even when there is no body.
 _LENGTH_EXPECTED = frozenset({"POST", "PUT", "PATCH"})
@@ -223,7 +227,8 @@ def modified(
     """The recorded request with ``modifications``; without any it is the same bytes.
 
     ``None`` as the value of a parameter, header or cookie removes it.
-    What matches ``placeholders`` in ``params`` is not encoded, so it can be filled in later.
+    What matches ``placeholders`` in ``params`` and ``form`` is not encoded, so it can be
+    filled in later.
     """
     unknown = [name for name in modifications if name not in MODIFICATIONS]
     if unknown:
@@ -263,7 +268,7 @@ def modified(
             removed.discard("cookie")
         else:
             removed.add("cookie")
-    request = _with_new_body(request, modifications, keep=given)
+    request = _with_new_body(request, modifications, headers, placeholders, keep=given)
     if removed:
         request = request.without_headers(removed)
     return Draft(url, request.with_headers(headers) if headers else request, frozenset(given))
@@ -295,15 +300,35 @@ def _body_text(body: object) -> str:
 
 
 def _with_new_body(
-    request: RequestText, modifications: dict[str, Any], *, keep: Iterable[str]
+    request: RequestText,
+    modifications: dict[str, Any],
+    headers: dict[str, str],
+    placeholders: re.Pattern[str] | None,
+    *,
+    keep: Iterable[str],
 ) -> RequestText:
     if "body" in modifications:
         request = _with_body(request, _body_text(modifications["body"]), keep=keep)
+    old = body = request.content
+    if form := modifications.get("form"):
+        sent = [*filter(None, map(_header, request.lines)), *headers.items()]
+        _check_form(body, [value for name, value in sent if name.lower() == "content-type"])
+        body = _with_fields(body, form, placeholders)
     if "json" in modifications or "json_remove" in modifications:
-        body = _with_json(request.content, modifications)
-        if body != request.content:
-            request = _with_body(request, body, keep=keep)
-    return request
+        body = _with_json(body, modifications)
+    return request if body == old else _with_body(request, body, keep=keep)
+
+
+def _check_form(body: str, types: list[str]) -> None:
+    """Fields that are added to any other body would only spoil it."""
+    if body.lstrip().startswith("{"):  # curl calls JSON a form if it is not told otherwise
+        raise ProxyError("The body is JSON, so form cannot change it. Use json instead")
+    if not any(_FORM in one.lower() for one in types):
+        found = printable(", ".join(types)) or "missing"
+        raise ProxyError(
+            f"form needs a body with the Content-Type {_FORM}, and here it is {found}. Use json or "
+            "body instead, or set the Content-Type in headers too"
+        )
 
 
 def _with_json(body: str, modifications: dict[str, Any]) -> str:
@@ -355,30 +380,40 @@ def _path(url: str) -> str:
 
 
 def _with_params(url: str, changes: dict[str, Any], placeholders: re.Pattern[str] | None) -> str:
-    """Set the changed parameters in place; every other one stays as it was written.
-
-    A list of values gives the parameter once for each, and None removes it.
-    """
     address, mark, query = url.partition("?")
     # A recorded address can hold a fragment. It stays, behind the parameters.
     before, sharp, fragment = (query if mark else address).partition("#")
     address, query = (address, before) if mark else (before, "")
+    query = _with_fields(query, changes, placeholders)
+    return (f"{address}?{query}" if query else address) + sharp + fragment
+
+
+def _with_fields(text: str, changes: dict[str, Any], placeholders: re.Pattern[str] | None) -> str:
+    """Set the changed fields of a query or a form in place; every other one stays as it was
+    written.
+
+    A list of values gives the field once for each, and None removes it.
+    """
+    if not isinstance(changes, dict) or any(isinstance(v, dict) for v in changes.values()):
+        raise ProxyError(
+            'params and form hold names and values, for example {"id": 2, "user[name]": "a"}'
+        )
     left: dict[str, Any] = {name: [] if value is None else value for name, value in changes.items()}
     parts: list[str] = []
-    for part in query.split("&") if query else []:
+    for part in text.split("&") if text else []:
         name = unquote_plus(part.partition("=")[0])
         if name not in changes:
             parts.append(part)
         elif name in left:
             parts += filter(None, [urlencode({name: left.pop(name)}, doseq=True)])
-    query = "&".join([*parts, *filter(None, [urlencode(left, doseq=True)])])
+    text = "&".join([*parts, *filter(None, [urlencode(left, doseq=True)])])
     # A placeholder has to survive the encoding: it is filled in, and its value encoded,
     # right before the request is sent.
     if placeholders:
         for value in changes.values():
             for placeholder in placeholders.finditer(str(value)):
-                query = query.replace(quote_plus(placeholder.group(0)), placeholder.group(0))
-    return (f"{address}?{query}" if query else address) + sharp + fragment
+                text = text.replace(quote_plus(placeholder.group(0)), placeholder.group(0))
+    return text
 
 
 def _with_cookies(header: str, changes: dict[str, Any]) -> str:

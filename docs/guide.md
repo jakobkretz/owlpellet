@@ -215,15 +215,16 @@ The environment says where things are. The proxy itself does not read these vari
 
 ### `repeat_request`
 
-`modifications` can have `method`, `url`, `params` (query keys to add, change or remove), `headers`, `body`, `json`, `json_remove` and `cookies`. Each one replaces only what it names.
+`modifications` can have `method`, `url`, `params`, `headers`, `body`, `form`, `json`, `json_remove` and `cookies`. Each one replaces only what it names.
 
 - Everything that is not named is sent unchanged, including odd headers, line endings and encodings.
-- `None` as a value in `params`, `headers` or `cookies` removes that entry. This sends a request without its login: `{"headers": {"Authorization": None}, "cookies": {"session": None}}`.
+- `params` adds, changes or removes parameters in the address, and only there. A field of a form is in the body: change it with `form`, as in `{"form": {"id": 2, "user[name]": "eve"}}`. Every other byte of the body stays. `form` needs a body with the type `application/x-www-form-urlencoded` and gives an error for any other, for example `multipart/form-data`. Give a whole new `body` then.
+- `None` as a value in `params`, `form`, `headers` or `cookies` removes that entry. This sends a request without its login: `{"headers": {"Authorization": None}, "cookies": {"session": None}}`.
 - Another `method` leaves the body and its headers as they are. To turn a POST into a GET without a body, use `{"method": "GET", "body": ""}`.
-- A list as a value in `params` gives the parameter once for each entry. `body` is text or `bytes`.
+- A list as a value in `params` or `form` gives the name once for each entry. `body` is text or `bytes`.
 - `json` sets single values in a JSON body and leaves every other byte of it alone: `{"json": {"user.id": 2, "items.0.price": 1}}`. Lists count from 0, and the next free number adds an entry. An object gets what it does not have yet. Here `None` is the value `null`; to remove something, name it in `json_remove`: `["user.role"]`.
 - A path with dots in a key is written as a JSON pointer: `/user.name/id`. If a key is there twice, both are changed.
-- A body that is compressed or no JSON gives an error. Give a whole new `body` then. With `body` and `json` together, `json` changes the new body.
+- A body that is compressed or no JSON gives an error. Give a whole new `body` then. With `body` and `form` or `json` together, the new body is changed.
 - Changed `cookies` go into one `Cookie` header, also when the recorded request had several.
 - A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding` or removes `Content-Length`, for example to test for request smuggling. An empty body gets `Content-Length: 0` with POST, PUT and PATCH, because some servers answer 411 without it, and no length with other methods.
 - A new host in `url` also sets `Host`, unless `headers` gives or removes it.

@@ -144,11 +144,13 @@ def test_browse_find_change_and_send_again(proxy: Running, shop: int) -> None:
 
 
 def test_a_request_again_with_another_method_and_no_login(proxy: Running, shop: int) -> None:
-    _browse(proxy, shop, "/api/orders?id=1", "X-User: alice\r\nCookie: sid=1\r\n", body="a=1")
+    form = "Content-Type: application/x-www-form-urlencoded\r\n"
+    login = "X-User: alice\r\nCookie: sid=1\r\n"
+    _browse(proxy, shop, "/api/orders?id=1", login + form, body="a=1&b=2")
     _recorded(1)
     changes = {"method": "PUT", "headers": {"X-User": None}, "cookies": {"sid": None}}
-    replay = owlpellet.repeat_request(1, changes)
-    assert _body(replay)["body"] == "a=1"
+    replay = owlpellet.repeat_request(1, {**changes, "form": {"a": "x&y"}})
+    assert _body(replay)["body"] == "a=x%26y&b=2"
     assert _body(replay)["user"] != "alice"
     (row,) = owlpellet.list_requests("source=replay method=PUT").rows
     raw = owlpellet.view_request(row.request.id).request_raw or b""

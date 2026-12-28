@@ -24,6 +24,7 @@ _INFO = RequestInfo(
     "1", "shop.test", 443, "POST", "/a", "id=1", is_tls=True, created_at=datetime.now(UTC)
 )
 _RAW = b'POST /a?id=1 HTTP/1.1\r\nHost: shop.test\r\nA: 1\r\nCookie: a=1\r\n\r\n{"b":1}'
+_FORM = b"POST /a HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nb=1"
 # One change for each modification. A new one needs an entry here and a text in the code.
 _CHANGES: dict[str, Any] = {
     "method": "PUT",
@@ -31,6 +32,7 @@ _CHANGES: dict[str, Any] = {
     "params": {"id": None},
     "headers": {"A": None},
     "body": "y",
+    "form": {"b": 2},
     "json": {"b": 2},
     "json_remove": ["b"],
     "cookies": {"a": None},
@@ -42,7 +44,8 @@ def test_every_modification_is_described_and_does_something() -> None:
     for name, change in _CHANGES.items():
         assert f"- {name}: {MODIFICATIONS[name]}" in describe.modifications()
         assert len(MODIFICATIONS[name]) > 10
-        assert modified(_INFO, _RAW, {name: change}).request.encode() != _RAW
+        raw = _FORM if name == "form" else _RAW
+        assert modified(_INFO, raw, {name: change}).request.encode() != raw
 
 
 def test_every_field_and_operator_of_the_search_is_described() -> None:

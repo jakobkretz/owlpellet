@@ -2,6 +2,10 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
+## Unreleased
+
+- `repeat_request` changes the fields of a form body with `form`. `params` changes only the address, so a field of the body kept its old value without a word. `params` and `form` refuse values that they cannot write, such as an object.
+
 ## 0.4.1 - 2026-12-27
 
 - A request whose target sent only an interim answer, such as `100 Continue`, is recorded without a response. Before, it had the status 0, `-status:*` did not find it, and `repeat_request` gave no `error`.
