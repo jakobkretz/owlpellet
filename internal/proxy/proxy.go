@@ -396,21 +396,23 @@ func (p *proxy) leave(to *plainTarget) *plainTarget { //nolint:unparam // the ca
 }
 
 // settle waits until every request has its answer, or the connection is no longer HTTP/1.
-// A target that says nothing for long is treated like the second.
+// A target that says nothing for long is treated like the second. When the client may have seen
+// the end of the answer, a second is long.
 func (t *plainTarget) settle() (switched bool) {
-	silence := time.NewTimer(t.conn.linger)
-	defer silence.Stop()
 	for {
-		idle, switched := t.s.state()
+		idle, unclear, switched := t.s.state()
 		if idle || switched {
 			return switched
 		}
+		patience := t.conn.linger
+		if unclear {
+			patience = min(patience, time.Second)
+		}
 		select {
 		case <-t.s.answered:
-			silence.Reset(t.conn.linger)
 		case <-t.gone:
 			return false
-		case <-silence.C:
+		case <-time.After(patience):
 			return true
 		}
 	}
@@ -424,6 +426,9 @@ func (p *proxy) passBody(client peeked, to *plainTarget, head []byte, whole bool
 		return p.passRest(client, to)
 	}
 	for !body.done {
+		if body.kind == untilClose { // its chunks cannot be read
+			return p.passRest(client, to)
+		}
 		ready, err := buffered(client)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -431,7 +436,7 @@ func (p *proxy) passBody(client peeked, to *plainTarget, head []byte, whole bool
 			}
 			return false
 		}
-		if idle, _ := to.s.state(); idle && !to.ended.Load() && asksForAddress(ready) {
+		if idle, _, _ := to.s.state(); idle && !to.ended.Load() && asksForAddress(ready) {
 			return true // the target refused the body before it was sent, so this is a new request
 		}
 		n := body.take(ready, func([]byte) {})
@@ -487,7 +492,7 @@ func asksForAddress(ready []byte) bool {
 // halfClosed waits for the rest of the answers after the client has stopped sending.
 func (p *proxy) halfClosed(to *plainTarget) {
 	to.s.clientStopped(noteBroken)
-	if idle, _ := to.s.state(); idle || to.conn.CloseWrite() != nil {
+	if idle, _, _ := to.s.state(); idle || to.conn.CloseWrite() != nil {
 		return
 	}
 	to.conn.limit()

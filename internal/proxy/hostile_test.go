@@ -200,6 +200,102 @@ func TestALengthThatNotAllClientsSeeHidesNothing(t *testing.T) {
 	}
 }
 
+// Clients do not agree on where these answers end. Tried with curl, Python and Chrome.
+func TestAClientThatGoesOnHasSeenTheEnd(t *testing.T) {
+	const length, chunks = "Content-Length", "Transfer-Encoding: chunked\r\n\r\n"
+	for answer, noted := range map[string]bool{
+		"200 OK\r\n" + length + " : 99999\r\n" + length + ": 5\r\n\r\nfirst":       true,
+		"200 OK\r\nTransfer-Encoding : chunked\r\n" + length + ": 5\r\n\r\nfirst":  true,
+		"200 OK\r\n" + length + ": 5\r\n Transfer-Encoding: chunked\r\n\r\nfirst":  true,
+		"200 OK\r\nTransfer-Encoding : chunked\r\n\r\n5;a\r\nfirst\r\n0\r\n\r\n":   true,
+		"200 OK\r\nTransfer-Encoding: identity\r\n" + length + ": 5\r\n\r\nfirst":  true,
+		"200 OK\r\nTransfer-Encoding: x, chunked\r\n\r\n5;a\r\nfirst\r\n0\r\n\r\n": true,
+		"200 OK\r\n" + length + ": 99999\r\n" + length + ": 5\r\n\r\nfirst":        true,
+		"200 OK\r\n" + length + ": 5 5\r\n\r\nfirst":                               true,
+		"200 OK\r\n\r\nfirst": true,
+		"200 OK\r\n" + length + ": 5\r\n\rX: y\r\nfirst\r\n\r\n":                    true,
+		"200 OK\r\n" + length + ": 5\r\n\rX: y\r\nfirst":                            true,
+		"205 Reset Content\r\n" + length + ": 99999\r\n\r\n":                        true,
+		"200 OK\r\n" + chunks + "5 5\r\nfirst\r\n0\r\n\r\n":                         true,
+		"200 OK\r\n" + chunks + "5\r\nfirstXX0\r\nffff\r\n\r\n":                     true,
+		"200 OK\r\n" + chunks + "5\r\nfirst\n10000\r\n\r\n":                         true,
+		"200 OK\r\n" + length + " : 99999\r\n\r\nfirst":                             true,
+		"200 OK\r\nTransfer-Encoding: chunked\r\n" + length + ": 6\r\n\r\nffff\r\n": true,
+		"200 OK\r\n" + length + ": 5\r\n\r\nfirst":                                  false,
+		"200 OK\r\n" + chunks + "5\r\nfirst\r\n0\r\n\r\n":                           false,
+		"204 No Content\r\n" + length + ": 99999\r\n\r\n":                           false,
+	} {
+		answer = "HTTP/1.1 " + answer
+		found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", answer, "GET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 201 Made\r\nContent-Length: 5\r\n\r\nsecnd")
+		if len(found) != 2 || found[0].path != "/1" || found[1].path != "/2" {
+			t.Errorf("%q: %+v", answer, found)
+			continue
+		}
+		first, second := found[0], found[1]
+		if first.status/100 != 2 || first.status == 201 || first.answerEnd.IsZero() || strings.Contains(string(first.answerHead)+string(first.answer.data), "secnd") {
+			t.Errorf("%q: %d %q %q", answer, first.status, first.answerHead, first.answer.data)
+		}
+		if raw := string(first.answerHead) + string(first.answer.data); noted && !strings.Contains(answer, "\nTransfer-Encoding: chunked\r\n") && raw != answer {
+			t.Errorf("%q: recorded as %q", answer, raw)
+		}
+		if said := strings.Contains(strings.Join(first.notes, "; "), noteGoesOn); said != noted {
+			t.Errorf("%q: %q", answer, first.notes)
+		}
+		if second.status != 201 || string(second.answer.data) != "secnd" || len(second.notes) > 0 {
+			t.Errorf("after %q: %d %q %q", answer, second.status, second.answer.data, second.notes)
+		}
+	}
+}
+
+// Some clients send the next request early, and still get the whole answer.
+func TestARequestThatComesEarlyCutsNoAnswer(t *testing.T) {
+	for _, parts := range [][2]string{
+		{"Content-Length: 10\r\n\r\nfirst", "after"},
+		{"Transfer-Encoding: Chunked\r\n\r\n5\r\nfirst\r\n5\r\n", "after\r\n0\r\n\r\n"},
+		{"Content-Length: 10\r\nX: ", "y\r\n\r\nfirstafter"},
+	} {
+		found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n"+parts[0], "GET /2 HTTP/1.1\r\n\r\n", parts[1]+"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nsecnd")
+		if len(found) != 2 || string(found[0].answer.data) != "firstafter" || string(found[1].answer.data) != "secnd" || len(found[0].notes)+len(found[1].notes) > 0 {
+			t.Errorf("%q: %+v", parts, found)
+		}
+	}
+	// With several requests on their way, one more says nothing.
+	found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\nfirst", "GET /3 HTTP/1.1\r\n\r\n", "after")
+	if len(found) != 3 || string(found[0].answer.data) != "firstafter" || len(found[0].notes) > 0 {
+		t.Errorf("%+v", found)
+	}
+}
+
+func TestWhatIsNoSizeOfAChunkIsContent(t *testing.T) {
+	for _, answer := range []string{
+		"Transfer-Encoding : chunked\r\n\r\n482913", "Transfer-Encoding: chunked\r\n\r\nno size\nat all",
+		"Transfer-Encoding: chunked\r\n\r\nno line at all", "Transfer-Encoding: chunked\r\n\r\n" + strings.Repeat("a", headLimit+1),
+	} {
+		_, body, _ := strings.Cut(answer, "\r\n\r\n")
+		found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n"+answer)
+		if len(found) != 1 || string(found[0].answer.data) != body {
+			t.Errorf("%.60q: %.60q", answer, found[0].answer.data)
+		}
+	}
+	if found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-End: 1\r\n"); string(found[0].trailer) != "X-End: 1\r\n" {
+		t.Errorf("%+v", found)
+	}
+	// What is left of one answer is not a part of the next.
+	found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n0\r\nX-End: 1\r\nleft", "GET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nA: b")
+	if len(found) != 2 || string(found[0].answer.data) != "aleft" || string(found[0].trailer) != "X-End: 1\r\n" || len(found[1].answer.data)+len(found[1].trailer) > 0 {
+		t.Errorf("%+v", found)
+	}
+}
+
+// curl and Python show it as a part of the answer before: they do not read this length.
+func TestAnInterimAnswerWithoutARequestIsRecorded(t *testing.T) {
+	const interim = "HTTP/1.1 103 Early Hints\r\nX: s3cr3t\r\n\r\n"
+	found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nfirst"+interim)
+	if len(found) != 2 || found[1].status != 103 || string(found[1].answerHead) != interim || !strings.Contains(strings.Join(found[1].notes, ""), "without a request") {
+		t.Errorf("%+v", found)
+	}
+}
+
 func TestOnlyALineAboutTheLengthMakesTheEndUnclear(t *testing.T) {
 	for line, clear := range map[string]bool{
 		"X-Long: one\r\n two": true, "X-Odd : 1": true, "no header at all": true, "Content-Length: 0": true,

@@ -75,6 +75,7 @@ func TestRequestsAfterOddOnesReachTheirOwnHost(t *testing.T) {
 	for _, odd := range []string{
 		"Upgrade: h2c\r\n\r\n", "Transfer-Encoding: x\r\n\r\n", "Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
 		"Content-Length : 0\r\n\r\n", "X: a\r\n Content-Length: 0\r\n\r\n",
+		"Transfer-Encoding: chunked\r\n\r\nno size\r\n", "Transfer-Encoding: chunked\r\n\r\n1\r\naXX\r\n",
 	} {
 		a := raw(t, func(c *net.TCPConn) {
 			for r := bufio.NewReader(c); ; {
@@ -100,6 +101,24 @@ func TestRequestsAfterOddOnesReachTheirOwnHost(t *testing.T) {
 		if got := bodies(t, c, 1); got != "b/2" {
 			t.Error(got)
 		}
+	}
+}
+
+// curl takes the last length and goes on. Nothing else comes from the target.
+func TestAnAnswerWithoutAClearEndDoesNotHoldUpOtherTargets(t *testing.T) {
+	const answer = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Length: 1\r\n\r\na"
+	a := raw(t, func(c *net.TCPConn) {
+		_, _ = c.Read(make([]byte, 100))
+		fmt.Fprint(c, answer)
+		_, _ = io.Copy(io.Discard, c)
+	})
+	b := answering(t, "b")
+	c := start(t).dial()
+	fmt.Fprintf(c, "GET http://%s/1 HTTP/1.1\r\nHost: x\r\n\r\n", a)
+	read(t, c, len(answer))
+	fmt.Fprintf(c, "GET http://%s/2 HTTP/1.1\r\nHost: x\r\n\r\n", b)
+	if got := bodies(t, c, 1); got != "b/2" {
+		t.Error(got)
 	}
 }
 

@@ -89,12 +89,13 @@ func (s *session) begins(now time.Time) time.Time {
 	return now
 }
 
-// state says whether every request has its answer.
-func (s *session) state() (idle, switched bool) {
+// state says whether every request has its answer, and otherwise whether the client may have seen
+// all of it.
+func (s *session) state() (idle, unclear, switched bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	h, ok := s.reader.(*http1)
-	return s.over || ok && len(h.waiting) == 0 && h.sending == nil, s.switched
+	return s.over || ok && len(h.waiting) == 0 && h.sending == nil, ok && h.unclear(), s.switched
 }
 
 func (s *session) hasAnswered() bool {
@@ -199,6 +200,7 @@ const (
 	noteClientLeft = "the client left before the exchange ended"
 	noteTargetLeft = "the target closed the connection before the exchange ended"
 	noteStopped    = "the proxy stopped before the exchange ended"
+	noteGoesOn     = "the end of the answer is not clear, it was taken to be where the client sent its next request"
 
 	// With one of these, why_not_repeatable in python/owlpellet/backend.py refuses to send a
 	// request again, as a part of it is missing in the history.
@@ -244,6 +246,7 @@ func (h *http1) fromClient(p []byte, now time.Time) {
 				p = p[1:]
 				continue
 			}
+			h.clientGoesOn(now)
 			created := h.s.begins(now)
 			h.sending = &exchange{protocol: "http1", created: created}
 			if begun := h.answering; begun != nil && len(h.waiting) == 0 {
@@ -295,6 +298,40 @@ func (h *http1) fromClient(p []byte, now time.Time) {
 	}
 }
 
+// clientGoesOn ends an answer without a clear end: a client that sends its next request has seen
+// one. Otherwise, a target could have all later answers taken for a part of this one.
+func (h *http1) clientGoesOn(now time.Time) {
+	if !h.unclear() {
+		return
+	}
+	e := h.answering
+	h.cut(e)
+	e.notes = append(e.notes, noteGoesOn)
+	h.answerEnded(now)
+}
+
+// unclear says that the client may have seen the end of the last answer, when none was seen here.
+func (h *http1) unclear() bool {
+	switch {
+	case len(h.waiting) == 0: // there is an answer, but nobody knows where the request ends
+		return h.sending != nil && h.requestBody.kind == untilClose
+	case len(h.waiting) > 1 || h.waiting[0] != h.answering:
+		return false
+	case h.answerHead:
+		return !h.answerBody.clear
+	}
+	return endsEarly(h.partHead)
+}
+
+// cut takes what there is of an answer that does not come to its end.
+func (h *http1) cut(e *exchange) {
+	if !h.answerHead && len(h.partHead) > 0 {
+		e.answerHead, e.status = h.partHead, statusOf(h.partHead)
+	}
+	e.answer.add(h.answerBody.line)
+	e.trailer = h.answerBody.trailer
+}
+
 // requestRead looks whether the request ends here.
 func (h *http1) requestRead(now time.Time) {
 	switch {
@@ -332,7 +369,7 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 				// The target saw one more request than was read here, as after request smuggling.
 				h.answering = &exchange{protocol: "http1", created: h.s.begins(now), requestDone: true, requestEnd: now, notes: []string{"the target sent this answer without a request of its own"}}
 			}
-			h.answerHead, h.partHead = false, nil
+			h.answerHead, h.partHead, h.answerBody = false, nil, framing{}
 			h.answering.answerStart = now
 		}
 		e := h.answering
@@ -364,14 +401,14 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 		head := h.partHead[:end:end]
 		h.partHead = nil
 		status := statusOf(head)
-		if status >= 100 && status < 200 && status != 101 {
+		if status >= 100 && status < 200 && status != 101 && len(h.waiting) > 0 {
 			e.expects = e.expects && status != 100
 			// The real answer still comes. Without one, the request got no answer.
 			e.answerStart, h.answering = time.Time{}, nil
 			continue
 		}
 		e.status, e.answerHead = status, head
-		if isOdd(head) {
+		if isOdd(head, aboutLength...) {
 			e.notes = append(e.notes, "clients may see different ends of this answer: a line about its length starts with a space or has one before its colon")
 		}
 		e.encoding = strings.Join(values(head, "content-encoding"), ",")
@@ -464,9 +501,7 @@ func (h *http1) closed(targetEnded bool, reason string, now time.Time) {
 		complete := e == h.answering && h.answerHead && h.answerBody.kind == untilClose && targetEnded
 		if e == h.answering {
 			e.answerEnd = now
-			if !h.answerHead && len(h.partHead) > 0 {
-				e.answerHead, e.status = h.partHead, statusOf(h.partHead)
-			}
+			h.cut(e)
 		}
 		if !complete || !e.requestDone && !e.broken {
 			e.notes = append(e.notes, reason)
