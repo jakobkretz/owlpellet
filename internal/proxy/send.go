@@ -138,6 +138,7 @@ func (p *proxy) send(host string, port int, isTLS bool, request []byte, limit ti
 	var collecting sync.WaitGroup
 	collecting.Go(func() {
 		for e := range p.out.finished {
+			p.out.packed.give(e.size())
 			if len(e.head) > 0 && len(exchanges) > 0 && len(exchanges[0].head) == 0 {
 				exchanges = slices.Insert(exchanges, 0, e) // an answer nobody asked for can end before it
 			} else {

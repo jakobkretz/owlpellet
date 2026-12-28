@@ -4,6 +4,7 @@ Notable changes to owlpellet. While the version starts with 0, any version may c
 
 ## Unreleased
 
+- Faster: 1.5 to 2 times as many requests per second, and searches during a scan take about half as long. A new history also takes about a third less space; an older one keeps its format and works as it is. In exchange, more is missing after `kill -9` under full load, up to about 2,500 of the newest entries. After Ctrl-C or SIGTERM nothing is.
 - `repeat_request` changes the fields of a form body with `form`. `params` changes only the address, so a field of the body kept its old value without a word. `params` and `form` refuse values that they cannot write, such as an object.
 - When the history cannot be written, for example because the disk is full, the proxy refuses new connections with status 502 and the reason, and keeps what it has until there is room. Before, entries were lost with only a line in the log. A proxy that ends without room exits with status 1.
 - `owlpellet send` records a request that was stopped while it waited for the answer. With more than one answer, it returns the one to the request, not the one that was complete first.

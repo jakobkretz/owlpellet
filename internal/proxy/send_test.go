@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -204,6 +205,21 @@ func TestTheAnswerToTheRequestComesFirst(t *testing.T) {
 	found, entries := sentTo(t, target, false, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc", 5*time.Second, nil)
 	if !strings.HasPrefix(string(found.Response), "HTTP/1.1 403") || len(entries) != maxExchanges || entries[0].status != 403 || !strings.Contains(found.Note, "; 2 more were not recorded") {
 		t.Errorf("%+v, %d entries", found, len(entries))
+	}
+}
+
+func TestSendTakesMoreThanFitsIntoTheRoom(t *testing.T) {
+	const size, times = 9 << 20, 8
+	target := raw(t, func(c *net.TCPConn) {
+		_, _ = c.Read(make([]byte, 5000))
+		for range times {
+			fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size)
+			_, _ = c.Write(make([]byte, size))
+		}
+	})
+	found, entries := sentTo(t, target, false, strings.Repeat("GET / HTTP/1.1\r\n\r\n", times), 10*time.Second, nil)
+	if len(entries) != times || found.Error != "" {
+		t.Errorf("%d entries, %q %q", len(entries), found.Error, found.Note)
 	}
 }
 

@@ -197,6 +197,7 @@ class HistoryStore:
         deadline = time.monotonic() + _BUSY_SECONDS
         while True:
             try:
+                self._db.execute("PRAGMA page_size = 16384")  # only counts for a new file
                 self._db.execute("PRAGMA journal_mode = WAL")
                 # A crash of the computer may cost the last entries, never the file.
                 self._db.execute("PRAGMA synchronous = NORMAL")

@@ -163,7 +163,9 @@ func (s *session) finish(e *exchange) {
 	if e.pushed {
 		from.agent = ""
 	}
-	s.out.finished <- finished{s.host, s.port, s.isTLS, e, from}
+	f := finished{s.host, s.port, s.isTLS, e, from}
+	s.out.packed.take(f.size())
+	s.out.finished <- f
 }
 
 // sealed is a connection that could not be opened. Only that it was there is recorded.

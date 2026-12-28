@@ -194,6 +194,41 @@ func (c *refusing) Close() error                    { c.closed.Store(true); retu
 func (c *refusing) CloseWrite() error               { return nil }
 func (c *refusing) SetReadDeadline(time.Time) error { return nil }
 
+// instant is a target that has answered before Write returns.
+type instant struct {
+	refusing
+	s *session
+}
+
+func (c *instant) Write(b []byte) (int, error) {
+	c.s.see(false, []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+	return len(b), nil
+}
+
+func TestARequestIsRecordedBeforeItIsSent(t *testing.T) {
+	for _, plain := range []bool{true, false} {
+		out := &recorder{finished: make(chan finished, 9), sessions: map[*session]struct{}{}}
+		s := out.session("", "h", 1, false)
+		to := &instant{s: s}
+		for _, request := range []string{"GET /1 HTTP/1.1\r\n\r\n", "GET /2 HTTP/1.1\r\n\r\n"} {
+			if plain {
+				(&plainTarget{conn: &patient{halfCloser: to}, s: s}).send([]byte(request))
+			} else {
+				_, _ = newProxy(nil, out, 0).pass(s, true, to, strings.NewReader(request))
+			}
+		}
+		s.end(true, noteTargetLeft)
+		if len(out.finished) != 2 {
+			t.Fatalf("plain %v: %d entries", plain, len(out.finished))
+		}
+		for _, path := range []string{"/1", "/2"} {
+			if e := <-out.finished; e.path != path || e.status != 200 || len(e.notes) > 0 {
+				t.Errorf("plain %v: %q %d %v", plain, e.path, e.status, e.notes)
+			}
+		}
+	}
+}
+
 func TestAnAnswerArrivesWholeWhenTheTargetStopsReading(t *testing.T) {
 	answer := "HTTP/1.1 413 Too large\r\nContent-Length: 5000\r\n\r\n" + strings.Repeat("x", 5000)
 	const request = "POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\n"

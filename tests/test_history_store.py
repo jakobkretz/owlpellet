@@ -225,6 +225,19 @@ def test_only_the_owner_can_read_the_traffic(tmp_path: Path) -> None:
         assert {stat.S_IMODE(path.stat().st_mode) for path in files} == {0o600}
 
 
+def test_a_new_history_has_large_pages_and_an_old_one_still_works(tmp_path: Path) -> None:
+    with closing(sqlite3.connect(tmp_path / "old.db")) as old:
+        old.execute("PRAGMA page_size = 4096")
+        old.execute("PRAGMA journal_mode = WAL")
+        old.execute("CREATE TABLE anything (x)")
+    for name, size in (("new.db", 16384), ("old.db", 4096)):
+        with HistoryStore(tmp_path / name) as store:
+            store.record(_entry())
+            assert store.list_requests().total == 1
+        with closing(sqlite3.connect(tmp_path / name)) as raw:
+            assert raw.execute("PRAGMA page_size").fetchone() == (size,)
+
+
 def test_a_new_file_can_be_opened_at_the_same_moment(tmp_path: Path) -> None:
     together = threading.Barrier(6)
 

@@ -16,11 +16,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	framing2 "golang.org/x/net/http2"
 )
 
 type rig struct {
@@ -308,6 +311,55 @@ func TestHTTP2WithAndWithoutTLS(t *testing.T) {
 			}
 		}
 		target.Close()
+	}
+}
+
+// Browsers send the priority, and some servers pad what they send.
+func TestHTTP2PriorityAndPaddingAreNoContent(t *testing.T) {
+	var client, target bytes.Buffer
+	c, s := framing2.NewFramer(&client, nil), framing2.NewFramer(&target, nil)
+	_ = c.WriteHeaders(framing2.HeadersFrameParam{StreamID: 1, BlockFragment: fields(":method", "POST", ":path", "/a", "x-a", "b"), EndHeaders: true, PadLength: 5, Priority: framing2.PriorityParam{Exclusive: true, Weight: 255}})
+	_ = c.WriteDataPadded(1, false, []byte("hel"), make([]byte, 9))
+	_ = c.WriteDataPadded(1, true, []byte("lo"), nil)
+	_ = s.WriteHeaders(framing2.HeadersFrameParam{StreamID: 1, BlockFragment: fields(":status", "200"), EndHeaders: true, PadLength: 3})
+	_ = s.WriteDataPadded(1, true, []byte("answer"), make([]byte, 200))
+	for _, size := range []int{1, 7, 1000} {
+		var turns []string
+		for part := range slices.Chunk(client.Bytes(), size) {
+			turns = append(turns, string(part), "")
+		}
+		for part := range slices.Chunk(target.Bytes(), size) {
+			turns = append(turns, "", string(part))
+		}
+		found := recorded(t, http2Reader, turns...)
+		if len(found) != 1 || string(found[0].head) != "POST /a HTTP/2.0\r\nx-a: b\r\n\r\n" || string(found[0].request.data) != "hello" || string(found[0].answer.data) != "answer" || len(found[0].notes) > 0 {
+			t.Errorf("in pieces of %d: %+v", size, found)
+		}
+	}
+}
+
+func TestTheDurationIsTheWaitForTheAnswer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(200 * time.Millisecond)
+		w.WriteHeader(200)
+		_ = http.NewResponseController(w).Flush()
+		time.Sleep(300 * time.Millisecond)
+	}))
+	defer server.Close()
+	r := start(t)
+	body, slow := io.Pipe()
+	go func() { time.Sleep(300 * time.Millisecond); fmt.Fprint(slow, "body"); slow.Close() }()
+	answer, err := client(r, func(*http.Transport) {}).Post(server.URL, "text/plain", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, answer.Body)
+	answer.Body.Close()
+	r.entries(1)
+	var ms int
+	if err := r.out.db.QueryRow("SELECT roundtrip_ms FROM exchanges").Scan(&ms); err != nil || ms < 190 || ms > 450 {
+		t.Errorf("%d ms, %v", ms, err)
 	}
 }
 

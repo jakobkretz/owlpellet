@@ -2,17 +2,87 @@ package proxy
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestAHistoryIsPrivateAndHasLargePages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openHistory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if found, err := os.Stat(path); err != nil || found.Mode().Perm() != 0o600 {
+		t.Errorf("%v %v", found.Mode(), err)
+	}
+	for name, wanted := range map[string]string{"page_size": "16384", "journal_mode": "wal", "journal_size_limit": "67108864"} {
+		var found string
+		if err := db.QueryRow("PRAGMA " + name).Scan(&found); err != nil || found != wanted {
+			t.Errorf("%s: %s %v", name, found, err)
+		}
+	}
+}
+
+func TestLargeBodiesMakeTheTrafficWait(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "history.db")
+	r, err := openRecorder(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := openHistory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	lock, err := other.Begin() // nothing can be stored
+	if err != nil {
+		t.Fatal(err)
+	}
+	const all, fits = 14, 2 * (roomBytes / bodyLimit)
+	s := r.session("", "h", 1, false)
+	taken := make(chan bool, all)
+	for range all {
+		go func() {
+			s.finish(&exchange{method: "POST", path: "/", request: kept{data: make([]byte, bodyLimit)}})
+			taken <- true
+		}()
+	}
+	for i := 0; i < 1000 && len(taken) < fits; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if len(taken) != fits {
+		t.Errorf("%d did not wait instead of %d", len(taken), fits)
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for range all {
+		select {
+		case <-taken:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the room is not given back")
+		}
+	}
+	var n int
+	if err := errors.Join(r.close(20*time.Second), other.QueryRow("SELECT count(*) FROM exchanges").Scan(&n)); err != nil || n != all {
+		t.Errorf("%d entries, %v", n, err)
+	}
+}
 
 func TestAFullDiskIsNamedAndLosesNothing(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

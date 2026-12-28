@@ -37,6 +37,7 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - Bodies up to 10 MiB each. A longer body is cut in the record, and the entry's `note` says so. Response bodies are stored unpacked (gzip, deflate, br and zstd), and the unpacked body is cut at 10 MiB too. A body that cannot be unpacked is stored as it came, and the `note` says so.
 - A request that the target makes up itself, with HTTP/2 server push, is recorded only if the client accepts such requests. The `note` says so, and the entry has no agent.
 - An entry is written when its exchange ends. A request that is still waiting, or a long stream, is not in the history until it has ended.
+- When the proxy is ended with Ctrl-C or SIGTERM, or its terminal is closed, it first writes everything, also what is still open. After `kill -9`, what was open is missing, and under full load also up to about 2,500 of the newest entries. A power failure can cost the newest entries, too. The file itself stays intact.
 - If the history cannot be written, for example because the disk is full, the proxy refuses new connections with status 502 and the reason, and writes a line to the log (standard error). What is under way waits until there is room again, so nothing is lost. If the proxy is ended before that, it exits with status 1 and the last entries are missing.
 
 ## Several agents
@@ -58,6 +59,8 @@ curl -x http://scanner-1:x@127.0.0.1:48080 --cacert ~/.owlpellet/ca.crt "https:/
 ## Cleaning up
 
 owlpellet never deletes anything, and the history has no limit in size. Use one history for each test, with `-history` or `OWLPELLET_HISTORY`. To delete it, end the proxy, the index and all programs that read the history. Then delete the whole set of files: `history.db`, `history-index.db`, and those with `-wal` and `-shm` at the end. Without the last ones, passwords and tokens can stay behind.
+
+New entries go into `history.db-wal` first. When searches follow each other without a pause during a fast scan, it can grow to several hundred megabytes. Afterwards it shrinks to 64 MB.
 
 ## Limits
 

@@ -20,11 +20,13 @@ import (
 )
 
 const (
-	waiting    = 32          // exchanges that wait for each of the two steps
-	batchSize  = 500         // entries stored in one transaction
-	batchBytes = 32 << 20    // from which on no more are added to it
-	busyTries  = 6           // of ten seconds each, while another process writes
-	troubled   = time.Second // between two tries when the history cannot be written
+	waiting    = 1000                 // small exchanges that wait for each of the two steps
+	roomBytes  = 64 << 20             // from which on large ones make the traffic wait, for each step
+	gather     = 2 * time.Millisecond // in which entries for one transaction come together
+	batchSize  = 500                  // entries stored in one transaction
+	batchBytes = 32 << 20             // from which on no more are added to it
+	busyTries  = 6                    // of ten seconds each, while another process writes
+	troubled   = time.Second          // between two tries when the history cannot be written
 )
 
 // The same tables as in python/owlpellet/history_store.py; a test there compares them.
@@ -107,13 +109,41 @@ type record struct {
 type recorder struct {
 	db       *sql.DB
 	finished chan finished
+	packed   room // of finished
 	rows     chan record
+	unpacked room // of rows
 	stored   chan struct{}
 	trouble  atomic.Pointer[sqlite.Error] // why the history cannot be written now, or nil
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
 	stopped  atomic.Bool // set before the sessions end: what is not recorded is not sent
+}
+
+// room makes whoever brings more than fits wait. One that is alone always fits.
+type room struct {
+	turn sync.Mutex // held while waiting, so that nobody overtakes
+	mu   sync.Mutex
+	more sync.Cond
+	held int
+}
+
+func (r *room) take(n int) {
+	r.turn.Lock()
+	defer r.turn.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for r.more.L = &r.mu; r.held > 0 && r.held+n > roomBytes; {
+		r.more.Wait()
+	}
+	r.held += n
+}
+
+func (r *room) give(n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.held -= n
+	r.more.Signal()
 }
 
 // openHistory opens the file, and makes it and its tables when they are missing.
@@ -129,7 +159,7 @@ func openHistory(path string) (*sql.DB, error) {
 	if err = f.Close(); err != nil {
 		return nil, err
 	}
-	pragmas := url.Values{"_pragma": {"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)"}, "_txlock": {"immediate"}}
+	pragmas := url.Values{"_pragma": {"busy_timeout(10000)", "journal_size_limit(67108864)", "synchronous(NORMAL)"}, "_txlock": {"immediate"}}
 	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Opaque: url.PathEscape(path), RawQuery: pragmas.Encode()}).String())
 	if err != nil {
 		return nil, err
@@ -137,7 +167,8 @@ func openHistory(path string) (*sql.DB, error) {
 	db.SetMaxOpenConns(1)
 	// SQLite does not wait when two processes set up a new file at once.
 	for range 50 {
-		if _, err = db.Exec(schema); !isBusy(err) {
+		// The size of the pages only counts for a new file, and only before WAL.
+		if _, err = db.Exec("PRAGMA page_size = 16384; PRAGMA journal_mode = WAL;" + schema); !isBusy(err) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -183,7 +214,10 @@ func openRecorder(path string) (*recorder, error) {
 	for range runtime.NumCPU() {
 		readers.Go(func() {
 			for e := range r.finished {
-				r.rows <- record{e.safeRow(), e.from}
+				size, row := e.size(), e.safeRow()
+				r.unpacked.take(weight(row))
+				r.rows <- record{row, e.from}
+				r.packed.give(size)
 			}
 		})
 	}
@@ -240,6 +274,7 @@ func (r *recorder) write() {
 	for next := range r.rows {
 		batch = append(batch[:0], next)
 		size := weight(next.row)
+		time.Sleep(gather) // also so that send and the index, which are other processes, get their turn
 	fill:
 		for len(batch) < batchSize && size < batchBytes {
 			select {
@@ -261,6 +296,8 @@ func (r *recorder) write() {
 				}
 			}
 		}
+		clear(batch) // large bodies must not stay in memory until the next batch
+		r.unpacked.give(size)
 	}
 }
 
@@ -292,6 +329,11 @@ func troubleOf(err error) *sqlite.Error {
 		}
 	}
 	return problem
+}
+
+// size is about what an exchange takes in memory before its answer is unpacked.
+func (e finished) size() int {
+	return len(e.head) + len(e.request.data) + len(e.answerHead) + len(e.answer.data)
 }
 
 // weight is about the size of an entry in memory.
