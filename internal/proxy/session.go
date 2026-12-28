@@ -103,8 +103,10 @@ func (s *session) hasAnswered() bool {
 	return s.spoke
 }
 
-func (s *session) see(fromClient bool, p []byte) {
+// see reports whether p is recorded: after the end of the session it is not.
+func (s *session) see(fromClient bool, p []byte) (recorded bool) {
 	s.guarded(func(now time.Time) {
+		recorded = true
 		if fromClient {
 			s.reader.fromClient(p, now)
 		} else {
@@ -118,6 +120,7 @@ func (s *session) see(fromClient bool, p []byte) {
 		default:
 		}
 	}
+	return recorded
 }
 
 func (s *session) end(targetEnded bool, reason string) {
@@ -140,7 +143,7 @@ func (s *session) guarded(read func(time.Time)) {
 			log.Printf("Could not read a connection to %s: %v", s.host, problem)
 			s.over = true
 			const reason = "the rest of this connection could not be read"
-			s.finish(&exchange{protocol: "http1", created: time.Now(), notes: []string{reason}})
+			s.finish(&exchange{protocol: "http1", created: time.Now(), requestDone: true, notes: []string{reason}})
 			defer func() { _ = recover() }()
 			s.reader.closed(false, reason, time.Now())
 		}
@@ -148,17 +151,21 @@ func (s *session) guarded(read func(time.Time)) {
 	read(time.Now())
 }
 
-// clientStopped is called when the client sends nothing more but still waits for answers.
-func (s *session) clientStopped() {
+// clientStopped is called when the client sends nothing more but still waits for answers. A
+// request that is not complete then gets the notes.
+func (s *session) clientStopped(notes ...string) {
 	s.guarded(func(time.Time) {
 		if h, ok := s.reader.(*http1); ok && h.sending != nil && !h.sending.broken {
 			h.sending.broken = true
-			h.sending.notes = append(h.sending.notes, "the client stopped sending within the request")
+			h.sending.notes = append(h.sending.notes, notes...)
 		}
 	})
 }
 
 func (s *session) finish(e *exchange) {
+	if !e.requestDone && !e.broken {
+		e.notes = append(e.notes, noteIncomplete)
+	}
 	from := origin{agent: s.agent}
 	if e.pushed {
 		from.agent = ""
@@ -192,7 +199,14 @@ const (
 	noteClientLeft = "the client left before the exchange ended"
 	noteTargetLeft = "the target closed the connection before the exchange ended"
 	noteStopped    = "the proxy stopped before the exchange ended"
+
+	// With one of these, why_not_repeatable in python/owlpellet/backend.py refuses to send a
+	// request again, as a part of it is missing in the history.
+	noteBroken     = "the client stopped sending within the request"
+	noteIncomplete = "the request is not complete"
 )
+
+var noteCut = fmt.Sprintf("only the first %d bytes of the request body were recorded", bodyLimit)
 
 var prefaceHead = []byte("PRI * HTTP/2.0\r\n\r\n")
 
@@ -351,6 +365,9 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 			continue
 		}
 		e.status, e.answerHead = status, head
+		if isOdd(head) {
+			e.notes = append(e.notes, "clients may see different ends of this answer: a line about its length starts with a space or has one before its colon")
+		}
 		e.encoding = strings.Join(values(head, "content-encoding"), ",")
 		// Without having been asked, the client goes on with HTTP/1, whatever the target says.
 		if status == 101 && len(values(e.head, "upgrade")) > 0 {
@@ -374,6 +391,7 @@ func (h *http1) answerEnded(now time.Time) {
 	if e == h.sending && e.expects && e.status >= 300 && len(e.request.data) == 0 {
 		// Refused before the body was sent: what comes next is a new request. After a
 		// success, clients still send the body.
+		e.notes = append(e.notes, noteIncomplete)
 		h.requestEnded(e.answerStart)
 		return
 	}
@@ -483,9 +501,4 @@ func statusOf(head []byte) int {
 		}
 	}
 	return 0
-}
-
-// cutNote is also read by why_not_repeatable in python/owlpellet/backend.py.
-func cutNote(recorded int) string {
-	return fmt.Sprintf("only the first %d bytes of the request body were recorded", recorded)
 }

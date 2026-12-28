@@ -125,18 +125,76 @@ func TestPromisesDoNotFillTheHistory(t *testing.T) {
 	if len(found) != 21 || !strings.Contains(strings.Join(found[19].notes, " "), "were not recorded") {
 		t.Errorf("%d entries, the last promise with %q", len(found), found[len(found)-2].notes)
 	}
+	reset := []byte{0, 0, 0, 8}
+	answer = ""
+	for i := range 3 * maxPromises { // without any field
+		answer += promise(uint32(2*i+2)) + frame(frameReset, 0, uint32(2*i+2), reset)
+	}
+	asked := frame(frameHeaders, flagEndHeaders, 1, fields(":method", "GET", ":path", "/"))
+	out := &recorder{finished: make(chan finished, 4*maxPromises), sessions: map[*session]struct{}{}}
+	s := out.session("", "h", 1, false)
+	s.reader = newHTTP2(s)
+	s.see(false, []byte(answer)) // before the client said what it takes
+	early := len(out.finished)
+	s.see(true, []byte(asked))
+	s.see(false, []byte(answer))
+	if early != 0 || len(out.finished) != maxPromises {
+		t.Errorf("%d promises before the request and %d after it", early, len(out.finished))
+	}
+}
+
+func TestAPromiseWithTooManyHeadersIsNamed(t *testing.T) {
+	many := []string{":path", "/"}
+	for i := range 380 {
+		many = append(many, fmt.Sprint("x-", i), strings.Repeat("x", 3000))
+	}
+	block := append(binary.BigEndian.AppendUint32(nil, 2), fields(many...)...)
+	answer := frame(framePush, 0, 1, block[:headLimit/2]) + frame(frameContinuation, flagEndHeaders, 1, block[headLimit/2:])
+	found := recorded(t, http2Reader, frame(frameHeaders, flagEndHeaders, 1, fields(":method", "GET", ":path", "/")), answer)
+	for _, e := range found {
+		if named := strings.Contains(strings.Join(e.notes, " "), "beginning of the headers"); len(found) != 2 || named != e.pushed {
+			t.Errorf("%d entries, pushed %v: %q", len(found), e.pushed, e.notes)
+		}
+	}
 }
 
 func TestALineThatGoesOnIsNoHeaderOfItsOwn(t *testing.T) {
-	for _, head := range []string{"X: a\r\n Content-Length: 2", "X: a\r\n\tTransfer-Encoding: chunked", "Content-Length : 2", "Content-Length\t: 2"} {
+	for _, head := range []string{"X: a\r\n Content-Length: 2", "X: a\r\n\tTransfer-Encoding: chunked"} {
 		found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n"+head+"\r\n\r\n2\r\nand what clients see, too")
-		if len(found) != 1 || !strings.HasSuffix(string(found[0].answer.data), "too") || len(found[0].notes) > 0 {
+		if len(found) != 1 || !strings.HasSuffix(string(found[0].answer.data), "too") || !strings.Contains(strings.Join(found[0].notes, ""), "different ends") {
 			t.Errorf("%q: %+v", head, found)
 		}
 	}
 	head := []byte("GET / HTTP/1.1\r\nA: 1\r\n  2 \r\n\tB: 3\r\nB : 4\r\na:5\r\n\r\n")
 	if a, b := values(head, "a"), values(head, "b"); !slices.Equal(a, []string{"1 2 B: 3", "5"}) || !slices.Equal(b, []string{"4"}) {
 		t.Errorf("%q %q", a, b)
+	}
+}
+
+// Browsers take the length and go on after it. curl, Python and Go read to the end.
+func TestALengthThatNotAllClientsSeeHidesNothing(t *testing.T) {
+	for _, head := range []string{"Content-Length : 5", "Content-Length\t: 5", "Content-Length:\r\n 5"} {
+		answer := "HTTP/1.1 200 OK\r\n" + head + "\r\n\r\n"
+		found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", answer+"first", "GET /2 HTTP/1.1\r\n\r\n", answer+"secndand the rest")
+		if len(found) != 3 {
+			t.Fatalf("%q: %d entries", head, len(found))
+		}
+		for i, body := range []string{"first", "secnd", "and the rest"} {
+			if string(found[i].answer.data) != body || !strings.Contains(strings.Join(found[i].notes, "; "), []string{"different ends", "different ends", "without a request"}[i]) {
+				t.Errorf("%q: %q %q", head, found[i].answer.data, found[i].notes)
+			}
+		}
+	}
+}
+
+func TestOnlyALineAboutTheLengthMakesTheEndUnclear(t *testing.T) {
+	for line, clear := range map[string]bool{
+		"X-Long: one\r\n two": true, "X-Odd : 1": true, "no header at all": true, "Content-Length: 0": true,
+		"Content-Length : 0": false, "X: a\r\n Content-Length: 0": false, "Transfer-Encoding:\r\n chunked": false, "transfer-encoding\t: chunked": false,
+	} {
+		if body := requestFraming([]byte("GET / HTTP/1.1\r\n" + line + "\r\n\r\n")); body.clear != clear {
+			t.Errorf("%q: %v", line, body.clear)
+		}
 	}
 }
 

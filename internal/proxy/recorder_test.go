@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -133,7 +134,53 @@ func TestAStopWithoutRoomIsAnError(t *testing.T) {
 	}
 }
 
+func TestAProxyThatEndsWithoutRoomSaysSo(t *testing.T) {
+	defer func(before time.Duration) { endTime = before }(endTime)
+	endTime = 300 * time.Millisecond
+	folder, own, done := t.TempDir(), unused(t), make(chan error, 1)
+	file := filepath.Join(folder, "h.db")
+	other, err := openHistory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	go func() { done <- Run(ctx, Options{Listen: own, History: file, Authority: folder}) }()
+	r := &rig{t: t, address: own}
+	r.waitForStart()
+	lock, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	c := r.dial()
+	fmt.Fprintf(c, "GET http://%s/ HTTP/1.1\r\n\r\n", unused(t))
+	if got, _ := io.ReadAll(c); !strings.HasPrefix(string(got), "HTTP/1.1 502") {
+		t.Errorf("%q", got)
+	}
+	stop()
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "could not be recorded") {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestARefusedEntryDoesNotStopTheOthers(t *testing.T) {
+	r := start(t)
+	if _, err := r.out.db.Exec("CREATE TRIGGER refuses BEFORE INSERT ON exchanges WHEN NEW.path = '/bad' BEGIN SELECT RAISE(ABORT, 'no'); END"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/bad", "/good"} {
+		r.out.session("", "a", 1, false).finish(&exchange{method: "GET", path: path, requestDone: true})
+	}
+	if e := r.entries(1)[0]; e.path != "/good" || r.out.trouble.Load() != nil {
+		t.Errorf("%+v %v", e, r.out.trouble.Load())
+	}
+}
+
 func TestAProgramCanOutliveItsTerminal(t *testing.T) {
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP) // nohup may run this test itself
+	signal.Reset(syscall.SIGHUP)
 	for ignored := range 2 {
 		if ignored == 1 {
 			signal.Ignore(syscall.SIGHUP) // as nohup does

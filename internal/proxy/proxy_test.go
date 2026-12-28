@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -67,6 +68,17 @@ func startWith(t *testing.T, change func(*proxy)) *rig {
 		}
 	})
 	return r
+}
+
+func (r *rig) waitForStart() {
+	for range 100 {
+		if c, err := net.Dial("tcp", r.address); err == nil {
+			c.Close()
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	r.t.Fatal("the proxy did not start")
 }
 
 // entries waits for n of them and fails when there are more.
@@ -381,7 +393,7 @@ func TestTargetProblemsReachTheClientAndTheHistory(t *testing.T) {
 	if got, _ := io.ReadAll(c); !strings.Contains(string(got), "does not connect to itself") {
 		t.Errorf("%q", got)
 	}
-	for i, want := range []string{"GET /y dial.*refused", "POST /body dial.*refused; " + cutNote(0), "CONNECT " + r.address + " the proxy.*itself"} {
+	for i, want := range []string{"GET /y dial.*refused", "POST /body dial.*refused; " + noteIncomplete, "CONNECT " + r.address + " the proxy.*itself"} {
 		e := r.entries(3)[i]
 		if got := e.method + " " + e.path + " " + e.note; !regexp.MustCompile("^"+want+"$").MatchString(got) || e.status != -1 {
 			t.Errorf("%q instead of %q", got, want)
@@ -395,7 +407,7 @@ func TestUnfinishedAndOddAnswersAreRecorded(t *testing.T) {
 		{"HEAD / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "", ""},
 		{"GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\npart", noteTargetLeft, "part"},
 		{"GET / HTTP/1.1\r\n\r\n", "SSH-2.0-x\r\n", "the answer is not HTTP", "SSH-2.0-x\r\n"},
-		{"GET / HTTP/1.1\r\nno end", "HTTP/1.1 408 Too slow\r\nContent-Length: 0\r\n\r\n", noteTargetLeft, ""},
+		{"GET / HTTP/1.1\r\nno end", "HTTP/1.1 408 Too slow\r\nContent-Length: 0\r\n\r\n", noteTargetLeft + "; " + noteIncomplete, ""},
 		{"GET / HTTP/1.1\r\n\r\n", "", noteTargetLeft, ""},
 		{"GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 103 Early Hints\r\n\r\n", noteTargetLeft, ""},
 	}
@@ -449,7 +461,7 @@ func TestRefusedBodyDoesNotSwallowTheNextRequest(t *testing.T) {
 	read(t, c, len(answer))
 	fmt.Fprint(c, second)
 	read(t, c, len(answer))
-	if found := r.entries(2); found[0].path != "/1" || found[1].path != "/2" || found[1].status != 417 {
+	if found := r.entries(2); found[0].path != "/1" || found[0].note != noteIncomplete || found[1].path != "/2" || found[1].status != 417 || found[1].note != "" {
 		t.Errorf("%+v", found)
 	}
 }
@@ -620,7 +632,9 @@ func TestTLSThatCannotBeOpenedPassesUnread(t *testing.T) {
 	}
 }
 
-func TestOldServersAreReachedWithOpenSSL(t *testing.T) {
+// oldServer has nothing but what Go does not speak.
+func oldServer(t *testing.T, options ...string) (address string) {
+	t.Helper()
 	if err := exec.Command("openssl", "s_client", "-help").Run(); err != nil {
 		t.Skip("no OpenSSL here")
 	}
@@ -629,14 +643,15 @@ func TestOldServersAreReachedWithOpenSSL(t *testing.T) {
 	if out, err := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-subj", "/CN=old").CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
-	l, _ := net.Listen("tcp", "127.0.0.1:0")
-	address := l.Addr().String()
-	l.Close()
-	server := exec.Command("openssl", "s_server", "-accept", address, "-key", key, "-cert", cert, "-tls1_2", "-cipher", "DHE-RSA-AES128-SHA:@SECLEVEL=0", "-www")
+	address = unused(t)
+	server := exec.Command("openssl", append([]string{"s_server", "-accept", address, "-key", key, "-cert", cert, "-tls1_2", "-cipher", "DHE-RSA-AES128-SHA:@SECLEVEL=0"}, options...)...)
+	if _, err := server.StdinPipe(); err != nil { // without one, it ends at once
+		t.Fatal(err)
+	}
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = server.Process.Kill(); _ = server.Wait() }()
+	t.Cleanup(func() { _ = server.Process.Kill(); _ = server.Wait() })
 	for range 50 {
 		if c, err := net.Dial("tcp", address); err == nil {
 			c.Close()
@@ -644,6 +659,89 @@ func TestOldServersAreReachedWithOpenSSL(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	return address
+}
+
+func unused(t *testing.T) (address string) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().String()
+}
+
+// relayed says on the channel when the connection to the server ended on the side of the proxy.
+func relayed(t *testing.T, server string) (address string, ended chan struct{}) {
+	ended = make(chan struct{}, 9)
+	return raw(t, func(c *net.TCPConn) {
+		to, err := net.Dial("tcp", server)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer to.Close()
+		go func() { _, _ = io.Copy(c, to) }()
+		_, _ = io.Copy(to, c)
+		ended <- struct{}{}
+	}), ended
+}
+
+func TestOpenSSLEndsWithTheProxyAndNotBefore(t *testing.T) {
+	server, ended := relayed(t, oldServer(t))
+	p := newProxy(nil, nil, 0)
+	conn, _, err := p.openSSL(server, &tls.ClientHelloInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group, err := syscall.Getpgid(conn.(*child).process.Process.Pid); err != nil || group == syscall.Getpgrp() {
+		t.Errorf("Ctrl-C ends OpenSSL, too: group %d %v", group, err)
+	}
+	conn.Close()
+	<-ended
+
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	folder, own, done := t.TempDir(), unused(t), make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{Listen: own, History: filepath.Join(folder, "h.db"), Authority: filepath.Join(folder, "ca")})
+	}()
+	r := &rig{t: t, address: own}
+	r.waitForStart()
+	c := tls.Client(r.tunnel(server), &tls.Config{InsecureSkipVerify: true})
+	if _, err := io.WriteString(c, "GET / HTTP/1.1\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	<-ended // the first try, without OpenSSL
+	stop()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Error("OpenSSL goes on without the proxy")
+	}
+}
+
+func TestAStopEndsAHandshakeOfOpenSSL(t *testing.T) {
+	if err := exec.Command("openssl", "s_client", "-help").Run(); err != nil {
+		t.Skip("no OpenSSL here")
+	}
+	silent := raw(t, func(c *net.TCPConn) {
+		_, _ = c.Read(make([]byte, 1000))
+		_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM) // would end this test, too
+		_, _ = io.Copy(io.Discard, c)
+	})
+	begun := time.Now()
+	if _, _, err := newProxy(nil, nil, 0).openSSL(silent, &tls.ClientHelloInfo{}); err == nil || time.Since(begun) > connectTime/2 {
+		t.Errorf("%v after %v", err, time.Since(begun))
+	}
+}
+
+func TestOldServersAreReachedWithOpenSSL(t *testing.T) {
+	address := oldServer(t, "-www")
 	r := start(t)
 	for range 2 {
 		response, err := client(r, func(t *http.Transport) { t.DisableKeepAlives = true }).Get("https://" + address + "/")

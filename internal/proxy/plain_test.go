@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -98,6 +99,30 @@ func TestRequestsAfterOddOnesReachTheirOwnHost(t *testing.T) {
 		fmt.Fprintf(c, "GET http://%s/2 HTTP/1.1\r\nHost: x\r\n\r\n", b)
 		if got := bodies(t, c, 1); got != "b/2" {
 			t.Error(got)
+		}
+	}
+}
+
+// For the target, what comes at once behind an odd request can be a part of it.
+func TestNoOtherHostGetsWhatFollowsAnOddRequest(t *testing.T) {
+	for _, odd := range []string{"Content-Length : 0\r\n\r\n", "Content-Length : 3\r\n\r\nabc", "Transfer-Encoding : chunked\r\n\r\n0\r\n\r\n"} {
+		got := make(chan struct{}, 1)
+		a := raw(t, func(c *net.TCPConn) {
+			for r := bufio.NewReader(c); ; {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if strings.Contains(line, "/next") {
+					got <- struct{}{}
+				}
+			}
+		})
+		fmt.Fprintf(start(t).dial(), "POST http://%s/ HTTP/1.1\r\n%sGET http://%s/next HTTP/1.1\r\nCookie: s=1\r\n\r\n", a, odd, unused(t))
+		select {
+		case <-got:
+		case <-time.After(2 * time.Second):
+			t.Errorf("%q: the next request went to another host", odd)
 		}
 	}
 }
@@ -336,7 +361,10 @@ func TestAfterTheStopNothingIsSentUnrecorded(t *testing.T) {
 		fmt.Fprintf(c, "GET http://%s/1 HTTP/1.1\r\n\r\n", address)
 		<-got
 	}
-	r.out.stopped.Store(true)
+	r.closed = true
+	if err := r.out.close(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range clients {
 		fmt.Fprintf(c, "GET http://%s/2 HTTP/1.1\r\n\r\n", address)
 	}
@@ -344,6 +372,25 @@ func TestAfterTheStopNothingIsSentUnrecorded(t *testing.T) {
 	case sent := <-got:
 		t.Errorf("%q", sent)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// Between the stop and the end of a connection, a request is still recorded, so it is sent.
+func TestWhatIsRecordedDuringTheStopIsSent(t *testing.T) {
+	const request = "GET / HTTP/1.1\r\n\r\n"
+	for _, over := range []bool{false, true} {
+		out := &recorder{finished: make(chan finished, 9), sessions: map[*session]struct{}{}}
+		s := out.session("", "h", 1, false)
+		out.stopped.Store(true)
+		if over {
+			s.end(false, noteStopped)
+		}
+		var tunnel bytes.Buffer
+		_, _ = newProxy(nil, out, 0).pass(s, true, &tunnel, strings.NewReader(request))
+		plain := (&plainTarget{conn: &patient{halfCloser: &instant{s: s}}, s: s}).send([]byte(request))
+		if (tunnel.Len() == 0) != over || plain == over {
+			t.Errorf("over %v: sent %q and %v", over, tunnel.String(), plain)
+		}
 	}
 }
 
@@ -365,7 +412,7 @@ func TestAClientThatStopsWithinABodyGetsItsAnswer(t *testing.T) {
 		}
 	}
 	for _, e := range r.entries(6) {
-		if e.status != 400 || e.note != "the client stopped sending within the request" {
+		if e.status != 400 || e.note != noteBroken {
 			t.Errorf("%d %q", e.status, e.note)
 		}
 	}

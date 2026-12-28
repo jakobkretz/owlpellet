@@ -16,8 +16,8 @@ import (
 // mostEncodings is how often a body may be packed. curl has the same limit.
 const mostEncodings = 5
 
-// unpacked returns body without its compression, and whether that is all of it. What cannot
-// be unpacked stays as it is, and open is false.
+// unpacked returns body without its compression, and whether that is all of it. When it cannot
+// be unpacked completely, open is false and it stays as far as it could be.
 func unpacked(body []byte, encoding string) (found []byte, whole, open bool) {
 	encodings := strings.Split(encoding, ",")
 	whole, open = true, len(encodings) <= mostEncodings
@@ -39,7 +39,7 @@ func unpackedOnce(body []byte, encoding string) (found []byte, whole, open bool)
 	var err error
 	switch encoding {
 	case "gzip", "x-gzip", "deflate":
-		r, err = inflater(body)
+		r, err = inflater(body, encoding == "deflate")
 	case "br":
 		r = brotli.NewReader(bytes.NewReader(body))
 	case "zstd":
@@ -62,14 +62,18 @@ func unpackedOnce(body []byte, encoding string) (found []byte, whole, open bool)
 	return found[:min(len(found), bodyLimit)], err == nil && len(found) <= bodyLimit, true
 }
 
-// inflater goes by the first bytes: servers mix the three formats up.
-func inflater(body []byte) (io.Reader, error) {
+// inflater goes by the first bytes: servers mix the three formats up. The third has none of
+// its own, so any text would be taken for it if raw did not say that it can be there.
+func inflater(body []byte, raw bool) (io.Reader, error) {
 	r := bufio.NewReader(bytes.NewReader(body))
 	if len(body) > 1 && body[0] == 0x1f && body[1] == 0x8b {
 		return gzip.NewReader(r)
 	}
 	if len(body) > 1 && body[0]&0x0f == 8 && (int(body[0])<<8|int(body[1]))%31 == 0 {
 		return zlib.NewReader(r)
+	}
+	if !raw {
+		return nil, gzip.ErrHeader
 	}
 	return flate.NewReader(r), nil
 }

@@ -134,7 +134,9 @@ func TestARequestIsRecordedWhenTheTargetLeavesAtOnce(t *testing.T) {
 	target := raw(t, func(c *net.TCPConn) { c.Close() })
 	host, port, _ := splitAddress(target, 0)
 	for range 300 {
-		if exchanges, _, _ := newProxy(nil, newCollector(), 1).send(host, port, false, []byte("GET / HTTP/1.1\r\n\r\n"), time.Second); len(exchanges) != 1 {
+		exchanges, _, _, release := newProxy(nil, newCollector(), 1).send(host, port, false, []byte("GET / HTTP/1.1\r\n\r\n"), time.Second)
+		release()
+		if len(exchanges) != 1 {
 			t.Fatalf("%d exchanges", len(exchanges))
 		}
 	}

@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from itertools import chain
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote_plus, unquote_plus, urlencode, urlsplit
+from urllib.parse import quote_plus, unquote_plus, urlsplit
 
 from owlpellet.backend import ProxyError, Target
 from owlpellet.json_body import with_values, without_values
@@ -45,6 +46,10 @@ MODIFICATIONS = {
     "cookies": "cookies to set, by name. The others stay, None removes the cookie",
 }
 _FORM = "application/x-www-form-urlencoded"
+_FIELDS_WANTED = (
+    'params and form hold names and values, for example {"id": 2, "user[name]": "a"}. '
+    "A value is text, a number, true, false, a list of them, or None"
+)
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
 # Without a length, some servers answer these with 411 even when there is no body.
 _LENGTH_EXPECTED = frozenset({"POST", "PUT", "PATCH"})
@@ -309,23 +314,42 @@ def _with_new_body(
         request = _with_body(request, _body_text(modifications["body"]), keep=keep)
     old = body = request.content
     if form := modifications.get("form"):
-        sent = [*filter(None, map(_header, request.lines)), *headers.items()]
-        _check_form(body, [value for name, value in sent if name.lower() == "content-type"])
+        recorded = list(filter(None, map(_header, request.lines)))
+        if "body" not in modifications:
+            _check_unpacked(_values(recorded, "content-encoding"))
+        types = _values(recorded, "content-type")
+        # Another type for a body that is there already would not make a form of it.
+        open_to_types = "body" in modifications or not body or not types
+        types += _values(headers.items(), "content-type") if open_to_types else []
+        _check_form(body, types, open_to_types=open_to_types)
         body = _with_fields(body, form, placeholders)
     if "json" in modifications or "json_remove" in modifications:
         body = _with_json(body, modifications)
     return request if body == old else _with_body(request, body, keep=keep)
 
 
-def _check_form(body: str, types: list[str]) -> None:
+def _values(headers: Iterable[tuple[str, str]], name: str) -> list[str]:
+    return [value for key, value in headers if key.lower() == name]
+
+
+def _check_unpacked(encodings: list[str]) -> None:
+    if packed := [one for one in encodings if one.lower() not in {"", "identity"}]:
+        raise ProxyError(
+            f"The body is compressed ({printable(', '.join(packed))}), so form cannot change it. "
+            "Give a whole new body"
+        )
+
+
+def _check_form(body: str, types: list[str], *, open_to_types: bool) -> None:
     """Fields that are added to any other body would only spoil it."""
     if body.lstrip().startswith("{"):  # curl calls JSON a form if it is not told otherwise
         raise ProxyError("The body is JSON, so form cannot change it. Use json instead")
     if not any(_FORM in one.lower() for one in types):
         found = printable(", ".join(types)) or "missing"
+        way = ", or set the Content-Type in headers too" if open_to_types else ""
         raise ProxyError(
             f"form needs a body with the Content-Type {_FORM}, and here it is {found}. Use json or "
-            "body instead, or set the Content-Type in headers too"
+            f"body instead{way}"
         )
 
 
@@ -392,26 +416,37 @@ def _with_fields(text: str, changes: dict[str, Any], placeholders: re.Pattern[st
 
     A list of values gives the field once for each, and None removes it.
     """
-    if not isinstance(changes, dict) or any(isinstance(v, dict) for v in changes.values()):
-        raise ProxyError(
-            'params and form hold names and values, for example {"id": 2, "user[name]": "a"}'
-        )
-    left: dict[str, Any] = {name: [] if value is None else value for name, value in changes.items()}
+    if not isinstance(changes, dict):
+        raise ProxyError(_FIELDS_WANTED)
+    left = {str(k): _fields(str(k), v, placeholders) for k, v in changes.items()}
+    changed = set(left)
     parts: list[str] = []
     for part in text.split("&") if text else []:
         name = unquote_plus(part.partition("=")[0])
-        if name not in changes:
-            parts.append(part)
-        elif name in left:
-            parts += filter(None, [urlencode({name: left.pop(name)}, doseq=True)])
-    text = "&".join([*parts, *filter(None, [urlencode(left, doseq=True)])])
-    # A placeholder has to survive the encoding: it is filled in, and its value encoded,
-    # right before the request is sent.
-    if placeholders:
-        for value in changes.values():
-            for placeholder in placeholders.finditer(str(value)):
-                text = text.replace(quote_plus(placeholder.group(0)), placeholder.group(0))
-    return text
+        parts += left.pop(name, []) if name in changed else [part]
+    return "&".join([*parts, *chain.from_iterable(left.values())])
+
+
+def _fields(name: str, value: object, placeholders: re.Pattern[str] | None) -> list[str]:
+    values = value if isinstance(value, list | tuple) else [] if value is None else [value]
+    if not all(isinstance(one, str | bytes | int | float) for one in values):
+        raise ProxyError(_FIELDS_WANTED)
+    return [f"{_quoted(name, placeholders)}={_quoted(one, placeholders)}" for one in values]
+
+
+def _quoted(value: object, placeholders: re.Pattern[str] | None) -> str:
+    """The value, encoded. A placeholder in it has to survive that: it is filled in, and what
+    replaces it encoded, right before the request is sent.
+    """
+    if isinstance(value, bytes):
+        return quote_plus(value)
+    # true and false as JSON writes them, not as Python does
+    text = str(value).lower() if isinstance(value, bool) else str(value)
+    done, at = "", 0
+    for found in placeholders.finditer(text) if placeholders else ():
+        done += quote_plus(text[at : found.start()]) + found[0]
+        at = found.end()
+    return done + quote_plus(text[at:])
 
 
 def _with_cookies(header: str, changes: dict[str, Any]) -> str:

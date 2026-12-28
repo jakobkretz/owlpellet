@@ -29,8 +29,8 @@ const (
 
 	settingPush = 2
 
-	maxTable   = 1 << 16
-	maxStreams = 1000 // from which on promised streams are no longer recorded
+	maxTable    = 1 << 16
+	maxPromises = 1024 // of one connection that are recorded
 )
 
 // http2 reads the frames of both sides. Streams end in any order.
@@ -39,7 +39,7 @@ type http2 struct {
 	client, target *frames
 	streams        map[uint32]*exchange
 	noPush         bool // the client does not take promised streams
-	promised       int  // size of all their fields
+	promised       int  // size of all their fields, and a little for each
 }
 
 // frames cuts what one side sends into frames.
@@ -57,6 +57,7 @@ type frames struct {
 	stream    uint32
 	endStream bool
 	isPush    bool
+	asked     bool // the promise belongs to a request that waits for its answer
 }
 
 func newHTTP2(s *session) *http2 {
@@ -162,6 +163,7 @@ func (h *http2) frame(side *frames, isClient bool, kind, flags byte, stream uint
 			body = body[1 : len(body)-int(body[0])]
 		}
 		if kind == framePush {
+			side.asked = h.streams[stream] != nil
 			stream = binary.BigEndian.Uint32(body) & (1<<31 - 1)
 			body = body[4:]
 		} else if flags&flagPriority != 0 {
@@ -206,14 +208,16 @@ func (h *http2) frame(side *frames, isClient bool, kind, flags byte, stream uint
 
 // promise records a request that the target makes up, to send an answer nobody asked for. It
 // may not pass itself off as one of the client, and a few bytes must not fill the history.
+// Before the first request, nobody knows yet whether the client takes any.
 func (h *http2) promise(side *frames, now time.Time) {
-	if h.noPush || h.promised > headLimit || side.stream%2 != 0 || h.streams[side.stream] != nil || len(h.streams) >= maxStreams {
+	if h.noPush || !side.asked || h.promised >= headLimit || side.stream%2 != 0 || h.streams[side.stream] != nil {
 		return
 	}
 	h.requestFields(side.stream, side.fields, now)
 	e := h.streams[side.stream]
-	e.pushed, e.notes = true, []string{"the target made up this request (server push), the client did not send it"}
-	if h.promised += side.size; h.promised > headLimit {
+	e.pushed, e.headCut = true, side.size > headLimit
+	e.notes = append(e.notes, "the target made up this request (server push), the client did not send it")
+	if h.promised += side.size + headLimit/maxPromises; h.promised >= headLimit {
 		e.notes = append(e.notes, "those after it on this connection were not recorded")
 	}
 	h.ended(side.stream, true, now)

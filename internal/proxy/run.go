@@ -26,6 +26,9 @@ type Options struct {
 // Python side reads.
 const MaxFirstID = 1e17
 
+// endTime is how long the end waits for a history that cannot be written.
+var endTime = 10 * time.Second
+
 // Run passes traffic on until ctx ends, and then records what is still open.
 func Run(ctx context.Context, options Options) error {
 	ca, err := openAuthority(options.Authority)
@@ -52,7 +55,8 @@ func Run(ctx context.Context, options Options) error {
 	p := newProxy(ca, out, at.Port)
 	p.upstream = options.Upstream
 	accept(l, p)
-	return out.close(10 * time.Second)
+	defer p.children.Range(func(c, _ any) bool { c.(*child).Close(); return true }) // they would go on alone
+	return out.close(endTime)
 }
 
 // UntilStopped is done when someone ends the program. Closing the terminal ends it too, unless

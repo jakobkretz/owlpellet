@@ -29,10 +29,11 @@ class ProxyError(Exception):
     """The proxy refused a call or failed at it, for example over a bad filter."""
 
 
-# From the proxy, see cutNote and clientStopped in internal/proxy/session.go.
+# From the proxy, see noteCut, noteBroken and noteIncomplete in internal/proxy/session.go.
 _INCOMPLETE = (
     "bytes of the request body were recorded",
     "the client stopped sending within the request",
+    "the request is not complete",
 )
 
 

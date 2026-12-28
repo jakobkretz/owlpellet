@@ -38,6 +38,7 @@ type proxy struct {
 	sessions tls.ClientSessionCache
 	buffers  sync.Pool
 	old      sync.Map // addresses that only OpenSSL can talk to
+	children sync.Map // the processes of OpenSSL that hold a connection
 }
 
 func newProxy(ca *authority, out *recorder, port int) *proxy {
@@ -177,11 +178,7 @@ func (p *proxy) serve(c *net.TCPConn) {
 		if to == nil || to.s.host != host || to.s.port != port || to.s.agent != agent {
 			to = p.leave(to)
 			if to, err = p.plain(c, agent, host, port); err != nil {
-				problem := err
-				if !requestFraming(out).done { // its body is not read any more
-					problem = fmt.Errorf("%w; %s", err, cutNote(0))
-				}
-				p.failed(agent, host, port, false, out, problem)
+				p.failed(agent, host, port, false, out, err)
 				refuse(c, "502 Bad Gateway", err.Error())
 				return
 			}
@@ -356,8 +353,7 @@ func (p *proxy) answers(to *plainTarget, client *net.TCPConn) {
 }
 
 func (t *plainTarget) send(b []byte) bool {
-	t.s.see(true, b)
-	if t.s.out.stopped.Load() {
+	if !t.s.see(true, b) && t.s.out.stopped.Load() {
 		return false
 	}
 	_, err := t.conn.Write(b)
@@ -492,7 +488,7 @@ func asksForAddress(ready []byte) bool {
 
 // halfClosed waits for the rest of the answers after the client has stopped sending.
 func (p *proxy) halfClosed(to *plainTarget) {
-	to.s.clientStopped()
+	to.s.clientStopped(noteBroken)
 	if idle, _ := to.s.state(); idle || to.conn.CloseWrite() != nil {
 		return
 	}
@@ -627,7 +623,7 @@ func (p *proxy) passUnread(client *opening, agent, host string, port int, head [
 	s := p.out.session(agent, host, port, true)
 	s.mu.Lock()
 	s.reader = &sealed{s: s, e: &exchange{
-		protocol: "http1", method: "CONNECT", created: time.Now(), head: head,
+		protocol: "http1", method: "CONNECT", created: time.Now(), head: head, requestDone: true,
 		notes: []string{problem.Error()},
 	}}
 	s.mu.Unlock()
@@ -662,7 +658,7 @@ func (p *proxy) relay(s *session, clientSide, targetSide halfCloser) {
 	}()
 	written, err := p.pass(s, true, target, client)
 	if err == nil {
-		s.clientStopped() // before the target learns of it, as its answer can come at once
+		s.clientStopped(noteBroken) // before the target learns of it, as its answer can come at once
 	}
 	switch {
 	case !written:
@@ -695,9 +691,8 @@ func (p *proxy) pass(s *session, fromClient bool, to io.Writer, from io.Reader) 
 		n, err := from.Read(*buffer)
 		if n > 0 {
 			// Recorded first: the answer to these bytes must not be seen before them.
-			s.see(fromClient, (*buffer)[:n])
-			if fromClient && s.out.stopped.Load() {
-				return false, net.ErrClosed // it may not be in the history
+			if !s.see(fromClient, (*buffer)[:n]) && fromClient && s.out.stopped.Load() {
+				return false, net.ErrClosed
 			}
 			if _, writeErr := to.Write((*buffer)[:n]); writeErr != nil {
 				return false, writeErr

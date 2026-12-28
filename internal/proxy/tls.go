@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -101,6 +102,10 @@ func (p *proxy) openSSL(address string, hello *tls.ClientHelloInfo) (halfCloser,
 	defer outWrite.Close()
 	c := &child{in, out, exec.Command("openssl", args...)} //nolint:gosec // no shell reads the arguments
 	c.process.Stdin, c.process.Stdout = inRead, outWrite
+	c.process.SysProcAttr = ownGroup
+	end := func() { _ = c.process.Process.Kill() }
+	stopped, release := UntilStopped() // send does not wait for it yet, and would leave a process behind
+	defer release()
 	said, err := c.process.StderrPipe()
 	if err == nil {
 		err = c.process.Start()
@@ -110,8 +115,10 @@ func (p *proxy) openSSL(address string, hello *tls.ClientHelloInfo) (halfCloser,
 		out.Close()
 		return nil, "", fmt.Errorf("OpenSSL did not start: %w", err)
 	}
-	limit := time.AfterFunc(connectTime, func() { _ = c.process.Process.Kill() })
+	p.children.Store(c, nil)
+	limit := time.AfterFunc(connectTime, end)
 	defer limit.Stop()
+	defer context.AfterFunc(stopped, end)()
 	last := ""
 	for lines := bufio.NewScanner(said); lines.Scan(); {
 		if strings.HasPrefix(lines.Text(), "CONNECTION ESTABLISHED") {
@@ -119,15 +126,15 @@ func (p *proxy) openSSL(address string, hello *tls.ClientHelloInfo) (halfCloser,
 				for lines.Scan() {
 				}
 				_ = c.process.Wait()
+				p.children.Delete(c)
 			}()
 			return c, protocol, nil
 		}
 		last = lines.Text()
 	}
-	in.Close()
-	out.Close()
-	_ = c.process.Process.Kill()
+	_ = c.Close()
 	_ = c.process.Wait()
+	p.children.Delete(c)
 	return nil, "", fmt.Errorf("OpenSSL: %s", last)
 }
 

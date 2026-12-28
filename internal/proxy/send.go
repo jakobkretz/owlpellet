@@ -82,7 +82,8 @@ func Send(request []byte, options SendOptions) (Outcome, error) {
 			return Outcome{}, fmt.Errorf("nothing was sent, there is no entry %d that it could repeat", options.Repeats)
 		}
 	}
-	exchanges, left, elapsed := p.send(host, port, options.TLS, request, options.Limit)
+	exchanges, left, elapsed, release := p.send(host, port, options.TLS, request, options.Limit)
+	defer release()
 	found, err := keep(db, exchanges, left, origin{options.Agent, options.Repeats})
 	if err != nil {
 		return Outcome{}, err
@@ -133,8 +134,9 @@ func keep(db *sql.DB, exchanges []finished, left int, from origin) (Outcome, err
 }
 
 // send sends the request as it is and returns what happened, the exchange itself first, and
-// how many exchanges were left out. The time ends with the answer.
-func (p *proxy) send(host string, port int, isTLS bool, request []byte, limit time.Duration) (exchanges []finished, left int, elapsed time.Duration) {
+// how many exchanges were left out. The time ends with the answer. Nobody can stop the program
+// until release is called: the target may have the request, so it gets an entry first.
+func (p *proxy) send(host string, port int, isTLS bool, request []byte, limit time.Duration) (exchanges []finished, left int, elapsed time.Duration, release func()) {
 	var collecting sync.WaitGroup
 	collecting.Go(func() {
 		for e := range p.out.finished {
@@ -150,22 +152,22 @@ func (p *proxy) send(host string, port int, isTLS bool, request []byte, limit ti
 		}
 	})
 	var notes []string
-	elapsed = p.exchange(host, port, isTLS, request, limit, func(note string) { notes = append(notes, note) })
+	elapsed, release = p.exchange(host, port, isTLS, request, limit, func(note string) { notes = append(notes, note) })
 	close(p.out.finished)
 	collecting.Wait()
 	if len(exchanges) > 0 {
 		exchanges[0].notes = append(exchanges[0].notes, notes...)
 	}
-	return exchanges, left, elapsed
+	return exchanges, left, elapsed, release
 }
 
 // exchange calls differs with everything that did not reach the target as it is written.
-func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limit time.Duration, differs func(string)) time.Duration {
+func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limit time.Duration, differs func(string)) (elapsed time.Duration, release func()) {
 	begun := time.Now()
 	conn, protocol, err := p.open(host, port, isTLS, wantsHTTP2(request))
 	if err != nil {
 		p.failed("", host, port, isTLS, request, err)
-		return time.Since(begun)
+		return time.Since(begun), func() {}
 	}
 	defer conn.Close()
 	s := p.out.session("", host, port, isTLS)
@@ -173,9 +175,7 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 	// Closing ends everything that waits, also a write to a target that does not read.
 	end := time.AfterFunc(limit, func() { conn.Close() })
 	defer end.Stop()
-	// Whoever stops the program now still gets an entry: the target may have the request.
 	stopped, release := UntilStopped()
-	defer release()
 	defer context.AfterFunc(stopped, func() { conn.Close() })()
 	reason := func(err error, elapsed time.Duration) string {
 		if stopped.Err() != nil {
@@ -188,9 +188,9 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 		next.client.skip = len(preface)
 		s.reader = next
 		err = sendHTTP2(&watched{conn, s}, request, isTLS, differs)
-		elapsed := time.Since(begun)
+		elapsed = time.Since(begun)
 		s.end(err == nil, reason(err, elapsed))
-		return elapsed
+		return elapsed, release
 	}
 	if wantsHTTP2(request) {
 		line, rest, _ := bytes.Cut(request, []byte("\n"))
@@ -198,6 +198,7 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 		differs("the target does not speak HTTP/2, so the request was sent as HTTP/1.1")
 	}
 	s.see(true, request)
+	s.clientStopped() // whatever its head says, there is no more of it
 	written := make(chan int, 1)
 	go func() { // the target may answer before it has read everything
 		n, _ := conn.Write(request)
@@ -210,14 +211,14 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 		}
 	}()
 	surplus, err := readAnswers(&watched{conn, s}, s)
-	elapsed := time.Since(begun)
+	elapsed = time.Since(begun)
 	if err == nil && (surplus || maySplit.Match(request)) && end.Reset(moreTime) {
 		_, _ = io.Copy(io.Discard, &watched{conn, s})
 		s.end(false, "")
-		return elapsed
+		return elapsed, release
 	}
 	s.end(errors.Is(err, io.EOF) && elapsed < limit, reason(err, elapsed))
-	return elapsed
+	return elapsed, release
 }
 
 func reasonOf(err error, limit, elapsed time.Duration) string {

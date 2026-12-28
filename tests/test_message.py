@@ -341,6 +341,7 @@ def test_json_changes_of_the_wrong_kind_are_an_error(change: dict[str, Any]) -> 
         (b"", {"id": 1}, b"id=1"),
         (b"a=\xff&id=1", {"id": "\u00e4"}, b"a=\xff&id=%C3%A4"),
         (b"[0].Id=1", {"[0].Id": 2}, b"%5B0%5D.Id=2"),
+        (b"a=1", {"a": True, "b": [False, 1.5, b"\xff"]}, b"a=true&b=false&b=1.5&b=%FF"),
     ],
 )
 def test_fields_of_a_form_change_in_place(
@@ -358,6 +359,8 @@ def test_a_form_together_with_other_changes() -> None:
     assert _sent(chunked, form={"id": 20}) == _FORM_HEAD + b"Content-Length: 5\r\n\r\nid=20"
     raw = _FORM_HEAD + b"\r\nid=1"
     assert _sent(raw, body="b=1", form={"b": 2}).endswith(b"\r\n\r\nb=2")
+    packed = _FORM_HEAD + b"Content-Encoding: gzip\r\n\r\n\x1f\x8b"
+    assert _sent(packed, body="b=1", form={"b": 2}).endswith(b"\r\n\r\nb=2")
     assert _sent(raw, params={"id": 3}, form={"id": 2}).startswith(b"POST /a?id=3 ")
     assert _sent(raw, form={"id": 2}, headers={"Content-Length": "99"}).endswith(b" 99\r\n\r\nid=2")
     typed = {"content-type": "application/x-www-form-urlencoded; charset=utf-8"}
@@ -368,6 +371,7 @@ def test_a_form_together_with_other_changes() -> None:
     ("raw", "problem"),
     [
         (_FORM_HEAD + b'\r\n {"id": 1}', "body is JSON.*Use json"),
+        (_FORM_HEAD + b"Content-Encoding: gzip\r\n\r\n\x1f\x8b", "compressed .gzip.*new body"),
         (_RAW, "x-www-form-urlencoded, and here it is missing.*headers too"),
         (b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\n\r\n", "multipart"),
         (
@@ -381,7 +385,20 @@ def test_form_does_not_spoil_another_body(raw: bytes, problem: str) -> None:
         _sent(raw, form={"id": "2"})
 
 
-@pytest.mark.parametrize("fields", ["id=2", [["id", 2]], {"user": {"id": 2}}])
+def test_another_type_makes_no_form_of_a_multipart_body() -> None:
+    typed = {"Content-Type": "application/x-www-form-urlencoded"}
+    raw = b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\n\r\n"
+    with pytest.raises(ProxyError, match=r"boundary=x\. Use json or body instead$"):
+        _sent(raw + b"--x--\r\n", form={"id": 2}, headers=typed)
+    untyped = b"POST / HTTP/1.1\r\n\r\nid=1"
+    for request, body in ((raw, {}), (raw + b"--x--\r\n", {"body": "id=1"}), (untyped, {})):
+        assert _sent(request, **body, form={"id": 2}, headers=typed).endswith(b"\r\n\r\nid=2")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    ["id=2", [["id", 2]], *({"id": wrong} for wrong in ({"a": 2}, [{"a": 2}], [[2]], [None], {2}))],
+)
 def test_fields_of_the_wrong_kind_are_an_error(fields: Any) -> None:
     for change in ({"params": fields}, {"form": fields}):
         with pytest.raises(ProxyError, match="hold names and values"):
@@ -491,3 +508,10 @@ def test_a_placeholder_in_a_parameter_is_not_encoded() -> None:
     kept = modified(_INFO, _FORM_HEAD + b"\r\n", form, placeholders=re.compile(r"\{\{\w+\}\}"))
     assert kept.request.body == "t={{key}}+b"
     assert modified(_INFO, _RAW, changes).url.endswith("t=%7B%7Bkey%7D%7D+b")
+
+
+def test_only_new_fields_hold_placeholders() -> None:
+    raw = _FORM_HEAD + b"\r\nq=%7B%7Bkey%7D%7D&id=1"
+    form = {"form": {"id": "{{key}}", "{{name}} x": 2}}
+    kept = modified(_INFO, raw, form, placeholders=re.compile(r"\{\{\w+\}\}"))
+    assert kept.request.body == "q=%7B%7Bkey%7D%7D&id={{key}}&{{name}}+x=2"

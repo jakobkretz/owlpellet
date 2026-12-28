@@ -117,7 +117,7 @@ type recorder struct {
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
-	stopped  atomic.Bool // set before the sessions end: what is not recorded is not sent
+	stopped  atomic.Bool // set before the sessions end: from then on, what is not recorded is not sent
 }
 
 // room makes whoever brings more than fits wait. One that is alone always fits.
@@ -408,7 +408,7 @@ func (e finished) safeRow() (row []any) {
 func (e finished) row() []any {
 	notes := e.notes
 	if e.request.cut {
-		notes = append(notes, cutNote(bodyLimit))
+		notes = append(notes, noteCut)
 	}
 	path, query, _ := strings.Cut(e.path, "?")
 	path = text(path)
@@ -416,7 +416,8 @@ func (e finished) row() []any {
 	if !e.answerStart.IsZero() {
 		body, whole, open := unpacked(e.answer.data, e.encoding)
 		if !open {
-			notes = append(notes, fmt.Sprintf("the body of the answer could not be unpacked, its content-encoding is %.80q", e.encoding))
+			// Not with its value: a note must not say what a target wants it to say.
+			notes = append(notes, "the body of the answer could not be unpacked completely, see its Content-Encoding")
 		}
 		if e.answer.cut || !whole {
 			notes = append(notes, "only the beginning of the response body was recorded")

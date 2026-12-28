@@ -340,19 +340,24 @@ def test_a_restarted_proxy_continues_the_history(
 def test_what_is_open_when_the_proxy_ends_is_recorded(
     tmp_path: Path, program: Path, monkeypatch: pytest.MonkeyPatch, stop: signal.Signals
 ) -> None:
+    if signal.getsignal(stop) == signal.SIG_IGN:
+        pytest.skip("nohup runs these tests, and so the proxy goes on, too")
     with socket.create_server(("127.0.0.1", 0)) as silent:
         with running_proxy(tmp_path, program) as proxy:
             _use(monkeypatch, proxy)
             client = socket.create_connection(("127.0.0.1", proxy.port))
             address = f"http://127.0.0.1:{silent.getsockname()[1]}/open"
-            client.sendall(f"GET {address} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            client.sendall(f"POST {address} HTTP/1.1\r\nContent-Length: 9\r\n\r\nhalf".encode())
             target, _ = silent.accept()
-            assert target.recv(100).startswith(b"GET /open ")
+            assert target.recv(100).startswith(b"POST /open ")
             proxy.process.send_signal(stop)
             assert proxy.process.wait(20) == 0
         with client, target:
             assert owlpellet.list_requests("path=/open -status:*").total == 1
-    assert owlpellet.view_request(1).note == "the proxy stopped before the exchange ended"
+    note = "the proxy stopped before the exchange ended; the request is not complete"
+    assert owlpellet.view_request(1).note == note
+    with pytest.raises(owlpellet.ProxyError, match="not complete"):
+        owlpellet.repeat_request(1)
 
 
 def test_ids_begin_where_they_are_told_to_and_never_go_back(

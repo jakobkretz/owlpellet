@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	framing2 "golang.org/x/net/http2"
 )
 
 // sentTo sends a request and returns the outcome together with what the history holds.
@@ -33,7 +35,8 @@ func sentTo(t *testing.T, address string, isTLS bool, request string, limit time
 	if err != nil {
 		t.Fatal(err)
 	}
-	exchanges, left, elapsed := p.send(host, port, isTLS, []byte(request), limit)
+	exchanges, left, elapsed, release := p.send(host, port, isTLS, []byte(request), limit)
+	defer release()
 	found, err := keep(db, exchanges, left, origin{})
 	if err != nil {
 		t.Fatal(err)
@@ -178,10 +181,19 @@ func TestSendReportsWhyNoAnswerCame(t *testing.T) {
 }
 
 func TestASendThatIsStoppedLeavesAnEntry(t *testing.T) {
-	for version, frames := range map[string]int{"HTTP/1.1": 0, "HTTP/2": 100} {
+	for _, version := range []string{"HTTP/1.1", "HTTP/2"} {
 		request := "GET /slow " + version + "\r\nhost: a\r\n\r\n"
 		target := raw(t, func(c *net.TCPConn) {
-			read(t, c, min(len(request), len(preface)+frames))
+			if version == "HTTP/1.1" {
+				read(t, c, len(request))
+			} else {
+				read(t, c, len(preface))
+				for frames := framing2.NewFramer(nil, c); ; {
+					if one, err := frames.ReadFrame(); err != nil || one.Header().Type == framing2.FrameHeaders {
+						break
+					}
+				}
+			}
 			_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM) // send waits, so this ends only that
 			_, _ = io.Copy(io.Discard, c)
 		})
@@ -192,6 +204,44 @@ func TestASendThatIsStoppedLeavesAnEntry(t *testing.T) {
 		if len(entries) != 1 || entries[0].path != "/slow" {
 			t.Errorf("%s: %+v", version, entries)
 		}
+	}
+}
+
+func TestASendIsNotStoppedBeforeTheEntryIsStored(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "history.db")
+	other, err := openHistory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	lock, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := raw(t, func(c *net.TCPConn) {
+		_, _ = c.Read(make([]byte, 100))
+		fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+		time.Sleep(200 * time.Millisecond)
+		_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM) // would end this test, too
+		time.Sleep(200 * time.Millisecond)
+		_ = lock.Rollback()
+	})
+	found, err := Send([]byte("GET / HTTP/1.1\r\nHost: a\r\n\r\n"), SendOptions{History: file, Target: target, Limit: 5 * time.Second})
+	if err != nil || found.ID != 1 || len(found.Response) == 0 {
+		t.Errorf("%+v %v", found, err)
+	}
+}
+
+// A test may leave out the end of a request on purpose. The entry has all that was sent.
+func TestAShortRequestIsNotCalledIncomplete(t *testing.T) {
+	target := raw(t, func(c *net.TCPConn) {
+		_, _ = c.Read(make([]byte, 100))
+		fmt.Fprint(c, "HTTP/1.1 400 Bad\r\nContent-Length: 0\r\n\r\n")
+		_, _ = io.Copy(io.Discard, c)
+	})
+	found, entries := sentTo(t, target, false, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc", 5*time.Second, nil)
+	if len(entries) != 1 || len(found.Response) == 0 || found.Note != "" {
+		t.Errorf("%+v, %d entries", found, len(entries))
 	}
 }
 

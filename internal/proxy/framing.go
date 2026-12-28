@@ -140,9 +140,9 @@ func headEnd(head []byte, from int) int {
 	}
 }
 
-// values returns the values of a header in the order they were sent.
+// values returns the values of a header in the order they were sent. Its name can have a space
+// before the colon: browsers and some servers read it all the same.
 func values(head []byte, name string) []string {
-	isAnswer := bytes.HasPrefix(head, []byte("HTTP/"))
 	var found []string
 	ours := false
 	for i, line := range strings.Split(string(head), "\n") {
@@ -153,22 +153,24 @@ func values(head []byte, name string) []string {
 			continue
 		}
 		key, value, ok := strings.Cut(line, ":")
-		if !isAnswer { // some servers read "Name : value", clients skip it
-			key = strings.TrimSpace(key)
-		}
-		if ours = i > 0 && ok && strings.EqualFold(key, name); ours {
+		if ours = i > 0 && ok && strings.EqualFold(strings.TrimSpace(key), name); ours {
 			found = append(found, strings.TrimSpace(value))
 		}
 	}
 	return found
 }
 
-// isOdd says that programs read the lines of a head in different ways: one of them starts
+// isOdd says that programs see another end of this message: a line about its length starts
 // with a space, or has one before its colon.
 func isOdd(head []byte) bool {
-	_, lines, _ := bytes.Cut(head, []byte("\n"))
-	for line := range bytes.SplitSeq(lines, []byte("\n")) {
-		if name, _, _ := bytes.Cut(line, []byte(":")); bytes.ContainsAny(name, " \t") {
+	_, lines, _ := strings.Cut(string(head), "\n")
+	ours := false
+	for line := range strings.SplitSeq(lines, "\n") {
+		name, _, _ := strings.Cut(line, ":")
+		bare := strings.TrimSpace(name)
+		goesOn := ours && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t"))
+		ours = strings.EqualFold(bare, "content-length") || strings.EqualFold(bare, "transfer-encoding")
+		if goesOn || ours && bare != name {
 			return true
 		}
 	}
