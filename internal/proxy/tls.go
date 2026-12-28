@@ -69,6 +69,7 @@ func interrupted(problem error) bool {
 type child struct {
 	in, out *os.File
 	process *exec.Cmd
+	ended   chan struct{} // closed when it is gone
 }
 
 func (p *proxy) openSSL(address string, hello *tls.ClientHelloInfo) (halfCloser, string, error) {
@@ -100,9 +101,8 @@ func (p *proxy) openSSL(address string, hello *tls.ClientHelloInfo) (halfCloser,
 		return nil, "", err
 	}
 	defer outWrite.Close()
-	c := &child{in, out, exec.Command("openssl", args...)} //nolint:gosec // no shell reads the arguments
+	c := &child{in, out, exec.Command("openssl", args...), make(chan struct{})} //nolint:gosec // no shell reads the arguments
 	c.process.Stdin, c.process.Stdout = inRead, outWrite
-	c.process.SysProcAttr = ownGroup
 	end := func() { _ = c.process.Process.Kill() }
 	stopped, release := UntilStopped() // send does not wait for it yet, and would leave a process behind
 	defer release()
@@ -126,6 +126,7 @@ func (p *proxy) openSSL(address string, hello *tls.ClientHelloInfo) (halfCloser,
 				for lines.Scan() {
 				}
 				_ = c.process.Wait()
+				close(c.ended)
 				p.children.Delete(c)
 			}()
 			return c, protocol, nil
@@ -135,10 +136,28 @@ func (p *proxy) openSSL(address string, hello *tls.ClientHelloInfo) (halfCloser,
 	_ = c.Close()
 	_ = c.process.Wait()
 	p.children.Delete(c)
+	switch {
+	case !limit.Stop():
+		last = fmt.Sprintf("no handshake within %s", connectTime)
+	case c.process.ProcessState.ExitCode() < 0: // a signal
+		last = "stopped within the handshake"
+	}
 	return nil, "", fmt.Errorf("OpenSSL: %s", last)
 }
 
-func (c *child) Read(b []byte) (int, error)        { return c.out.Read(b) }
+func (c *child) Read(b []byte) (int, error) {
+	n, err := c.out.Read(b)
+	if errors.Is(err, io.EOF) {
+		<-c.ended
+		// 0 and 1 say that the target closed the connection. After a reset or a signal, a part
+		// of the answer can be missing.
+		if code := c.process.ProcessState.ExitCode(); code != 0 && code != 1 {
+			return n, io.ErrUnexpectedEOF
+		}
+	}
+	return n, err
+}
+
 func (c *child) Write(b []byte) (int, error)       { return c.in.Write(b) }
 func (c *child) CloseWrite() error                 { return c.in.Close() }
 func (c *child) SetReadDeadline(t time.Time) error { return c.out.SetReadDeadline(t) }

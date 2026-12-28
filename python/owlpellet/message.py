@@ -12,6 +12,7 @@ puts the values in right before the request is sent, and ``response_summary`` ma
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any
@@ -418,7 +419,7 @@ def _with_fields(text: str, changes: dict[str, Any], placeholders: re.Pattern[st
     """
     if not isinstance(changes, dict):
         raise ProxyError(_FIELDS_WANTED)
-    left = {str(k): _fields(str(k), v, placeholders) for k, v in changes.items()}
+    left = {_plain(k): _fields(_plain(k), v, placeholders) for k, v in changes.items()}
     changed = set(left)
     parts: list[str] = []
     for part in text.split("&") if text else []:
@@ -428,25 +429,33 @@ def _with_fields(text: str, changes: dict[str, Any], placeholders: re.Pattern[st
 
 
 def _fields(name: str, value: object, placeholders: re.Pattern[str] | None) -> list[str]:
-    values = value if isinstance(value, list | tuple) else [] if value is None else [value]
-    if not all(isinstance(one, str | bytes | int | float) for one in values):
-        raise ProxyError(_FIELDS_WANTED)
-    return [f"{_quoted(name, placeholders)}={_quoted(one, placeholders)}" for one in values]
+    values: Iterable[object] = [] if value is None else [value]
+    if isinstance(value, Collection) and not isinstance(value, str | bytes | dict):
+        values = value
+    for one in values:
+        if one is None or (isinstance(one, Collection) and not isinstance(one, str | bytes)):
+            raise ProxyError(_FIELDS_WANTED)
+    return [f"{_quoted(name, placeholders)}={_quoted(_plain(one), placeholders)}" for one in values]
 
 
-def _quoted(value: object, placeholders: re.Pattern[str] | None) -> str:
-    """The value, encoded. A placeholder in it has to survive that: it is filled in, and what
+def _plain(value: object) -> str:
+    """The text that urlencode takes for a value, but true and false as JSON writes them."""
+    if isinstance(value, bytes):
+        return _decoded(value)
+    if isinstance(value, str):
+        return str.__str__(value)  # the text of an enum, not its name
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def _quoted(text: str, placeholders: re.Pattern[str] | None) -> str:
+    """The text, encoded. A placeholder in it has to survive that: it is filled in, and what
     replaces it encoded, right before the request is sent.
     """
-    if isinstance(value, bytes):
-        return quote_plus(value)
-    # true and false as JSON writes them, not as Python does
-    text = str(value).lower() if isinstance(value, bool) else str(value)
     done, at = "", 0
     for found in placeholders.finditer(text) if placeholders else ():
-        done += quote_plus(text[at : found.start()]) + found[0]
+        done += quote_plus(_encoded(text[at : found.start()])) + found[0]
         at = found.end()
-    return done + quote_plus(text[at:])
+    return done + quote_plus(_encoded(text[at:]))
 
 
 def _with_cookies(header: str, changes: dict[str, Any]) -> str:

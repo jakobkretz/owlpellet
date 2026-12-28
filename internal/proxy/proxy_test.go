@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -688,19 +689,46 @@ func relayed(t *testing.T, server string) (address string, ended chan struct{}) 
 	}), ended
 }
 
-func TestOpenSSLEndsWithTheProxyAndNotBefore(t *testing.T) {
-	server, ended := relayed(t, oldServer(t))
-	p := newProxy(nil, nil, 0)
-	conn, _, err := p.openSSL(server, &tls.ClientHelloInfo{})
-	if err != nil {
-		t.Fatal(err)
+func TestAnAnswerThatOpenSSLCouldNotFinishIsNotWhole(t *testing.T) {
+	server := oldServer(t)
+	for how, want := range map[string]error{"closed": io.EOF, "reset": io.ErrUnexpectedEOF, "killed": io.ErrUnexpectedEOF} {
+		end := make(chan struct{})
+		address := raw(t, func(c *net.TCPConn) {
+			to, err := net.Dial("tcp", server)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer to.Close()
+			go func() { _, _ = io.Copy(to, c) }()
+			go func() { _, _ = io.Copy(c, to) }()
+			<-end
+			if how == "reset" {
+				_ = c.SetLinger(0)
+			}
+		})
+		conn, _, err := newProxy(nil, nil, 0).openSSL(address, &tls.ClientHelloInfo{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if how == "killed" {
+			_ = conn.(*child).process.Process.Signal(syscall.SIGTERM)
+		} else {
+			close(end)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := conn.Read(make([]byte, 100)); !errors.Is(err, want) {
+			t.Errorf("%s: %v", how, err)
+		}
+		if how == "killed" {
+			close(end)
+		}
+		conn.Close()
 	}
-	if group, err := syscall.Getpgid(conn.(*child).process.Process.Pid); err != nil || group == syscall.Getpgrp() {
-		t.Errorf("Ctrl-C ends OpenSSL, too: group %d %v", group, err)
-	}
-	conn.Close()
-	<-ended
+}
 
+func TestOpenSSLEndsWithTheProxy(t *testing.T) {
+	server, ended := relayed(t, oldServer(t))
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	folder, own, done := t.TempDir(), unused(t), make(chan error, 1)
@@ -735,7 +763,7 @@ func TestAStopEndsAHandshakeOfOpenSSL(t *testing.T) {
 		_, _ = io.Copy(io.Discard, c)
 	})
 	begun := time.Now()
-	if _, _, err := newProxy(nil, nil, 0).openSSL(silent, &tls.ClientHelloInfo{}); err == nil || time.Since(begun) > connectTime/2 {
+	if _, _, err := newProxy(nil, nil, 0).openSSL(silent, &tls.ClientHelloInfo{}); err == nil || !strings.Contains(err.Error(), "stopped within the handshake") || time.Since(begun) > connectTime/2 {
 		t.Errorf("%v after %v", err, time.Since(begun))
 	}
 }

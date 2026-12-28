@@ -275,9 +275,7 @@ func withoutProxyHeaders(head []byte) []byte {
 	out := make([]byte, 0, len(head))
 	dropped := false
 	for i, line := range bytes.SplitAfter(head, []byte("\n")) {
-		// A line that starts with a space belongs to the header before it.
-		follows := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
-		if i == 0 || !follows {
+		if i == 0 || !goesOn(line) {
 			name, _, found := strings.Cut(strings.ToLower(string(line)), ":")
 			name = strings.TrimSpace(name) // as values reads it
 			dropped = i > 0 && found && (name == "proxy-connection" || name == "proxy-authorization")

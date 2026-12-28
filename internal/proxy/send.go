@@ -165,12 +165,12 @@ func (p *proxy) send(host string, port int, isTLS bool, request []byte, limit ti
 func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limit time.Duration, differs func(string)) (elapsed time.Duration, release func()) {
 	begun := time.Now()
 	conn, protocol, err := p.open(host, port, isTLS, wantsHTTP2(request))
+	s := p.out.session("", host, port, isTLS)
 	if err != nil {
-		p.failed("", host, port, isTLS, request, err)
+		s.unread(request, begun, err.Error())
 		return time.Since(begun), func() {}
 	}
 	defer conn.Close()
-	s := p.out.session("", host, port, isTLS)
 	begun = time.Now()
 	// Closing ends everything that waits, also a write to a target that does not read.
 	end := time.AfterFunc(limit, func() { conn.Close() })
@@ -183,13 +183,19 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 		}
 		return reasonOf(err, limit, elapsed)
 	}
+	over := func(whole bool, err error) {
+		s.end(whole, reason(err, elapsed))
+		if s.newest.IsZero() { // for example when the target closed the connection at once
+			s.unread(request, begun, reason(err, elapsed))
+		}
+	}
 	if protocol == "h2" {
 		next := newHTTP2(s)
 		next.client.skip = len(preface)
 		s.reader = next
 		err = sendHTTP2(&watched{conn, s}, request, isTLS, differs)
 		elapsed = time.Since(begun)
-		s.end(err == nil, reason(err, elapsed))
+		over(err == nil, err)
 		return elapsed, release
 	}
 	if wantsHTTP2(request) {
@@ -217,8 +223,21 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 		s.end(false, "")
 		return elapsed, release
 	}
-	s.end(errors.Is(err, io.EOF) && elapsed < limit, reason(err, elapsed))
+	over(errors.Is(err, io.EOF) && elapsed < limit, err)
 	return elapsed, release
+}
+
+// unread records a request that was not sent, or that has only empty lines. All of it is one
+// entry, whatever its head says.
+func (s *session) unread(request []byte, begun time.Time, reason string) {
+	end := headEnd(request, 0)
+	if end < 0 {
+		end = len(request)
+	}
+	e := &exchange{protocol: "http1", created: begun, head: request[:end:end], requestDone: true, notes: []string{reason}}
+	e.method, e.path = requestLine(e.head)
+	e.request.add(request[end:])
+	s.finish(e)
 }
 
 func reasonOf(err error, limit, elapsed time.Duration) string {

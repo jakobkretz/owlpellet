@@ -145,32 +145,38 @@ func headEnd(head []byte, from int) int {
 func values(head []byte, name string) []string {
 	var found []string
 	ours := false
-	for i, line := range strings.Split(string(head), "\n") {
-		if i > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) {
-			if ours { // the header before it goes on
-				found[len(found)-1] = strings.TrimSpace(found[len(found)-1] + " " + strings.TrimSpace(line))
+	_, lines, _ := bytes.Cut(head, []byte("\n"))
+	for line := range bytes.SplitSeq(lines, []byte("\n")) {
+		if goesOn(line) {
+			if ours {
+				found[len(found)-1] = strings.TrimSpace(found[len(found)-1] + " " + string(bytes.TrimSpace(line)))
 			}
 			continue
 		}
-		key, value, ok := strings.Cut(line, ":")
-		if ours = i > 0 && ok && strings.EqualFold(strings.TrimSpace(key), name); ours {
-			found = append(found, strings.TrimSpace(value))
+		key, value, ok := bytes.Cut(line, []byte(":"))
+		if ours = ok && strings.EqualFold(string(bytes.TrimSpace(key)), name); ours {
+			found = append(found, string(bytes.TrimSpace(value)))
 		}
 	}
 	return found
 }
 
+// goesOn says that a line belongs to the header before it.
+func goesOn(line []byte) bool { return len(line) > 0 && (line[0] == ' ' || line[0] == '\t') }
+
 // isOdd says that programs see another end of this message: a line about its length starts
 // with a space, or has one before its colon.
 func isOdd(head []byte) bool {
-	_, lines, _ := strings.Cut(string(head), "\n")
 	ours := false
-	for line := range strings.SplitSeq(lines, "\n") {
-		name, _, _ := strings.Cut(line, ":")
-		bare := strings.TrimSpace(name)
-		goesOn := ours && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t"))
-		ours = strings.EqualFold(bare, "content-length") || strings.EqualFold(bare, "transfer-encoding")
-		if goesOn || ours && bare != name {
+	_, lines, _ := bytes.Cut(head, []byte("\n"))
+	for line := range bytes.SplitSeq(lines, []byte("\n")) {
+		if ours && goesOn(line) {
+			return true
+		}
+		name, _, _ := bytes.Cut(line, []byte(":"))
+		bare := bytes.TrimSpace(name)
+		ours = bytes.EqualFold(bare, []byte("content-length")) || bytes.EqualFold(bare, []byte("transfer-encoding"))
+		if ours && len(bare) != len(name) {
 			return true
 		}
 	}

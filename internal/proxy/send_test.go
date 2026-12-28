@@ -245,6 +245,32 @@ func TestAShortRequestIsNotCalledIncomplete(t *testing.T) {
 	}
 }
 
+func TestWhatWasNotSentIsOneWholeEntry(t *testing.T) {
+	nobody := unused(t)
+	for _, request := range []string{
+		"POST /a HTTP/2.0\r\nHost: a\r\n\r\nno length",
+		"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc",
+		"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n",
+		"GET /a HTTP/1.1\r\nHost",
+	} {
+		found, entries := sentTo(t, nobody, false, request, 5*time.Second, nil)
+		if len(entries) != 1 || entries[0].path != "/a" || string(entries[0].request) != request || !strings.HasPrefix(found.Error, "dial tcp") || strings.Contains(found.Error, noteIncomplete) {
+			t.Errorf("%q: %+v, %d entries", request, found, len(entries))
+		}
+	}
+}
+
+func TestATargetThatClosesAtOnceLeavesAnEntry(t *testing.T) {
+	target := raw(t, func(c *net.TCPConn) { _ = c.SetLinger(0) })
+	for i := range 60 {
+		request := []string{"GET /a HTTP/2\r\nHost: a\r\n\r\n", "GET /a HTTP/1.1\r\nHost: a\r\n\r\n", "\r\n\r\n"}[i%3]
+		found, entries := sentTo(t, target, false, request, 5*time.Second, nil)
+		if len(entries) != 1 || found.ID == 0 || found.Error == "" || i%3 < 2 && entries[0].path != "/a" {
+			t.Fatalf("%q: %+v, %d entries", request, found, len(entries))
+		}
+	}
+}
+
 func TestTheAnswerToTheRequestComesFirst(t *testing.T) {
 	target := raw(t, func(c *net.TCPConn) {
 		_, _ = bufio.NewReader(c).ReadString('\n')

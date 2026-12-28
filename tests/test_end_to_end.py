@@ -321,6 +321,14 @@ def test_a_request_recorded_in_part_is_not_repeated(proxy: Running, shop: int) -
     with pytest.raises(owlpellet.ProxyError, match="not complete"):
         owlpellet.repeat_request(3)
 
+    # With a new body, the half of a header would be sent as if it were all of it.
+    head = f"POST http://127.0.0.1:{shop}/ HTTP/1.1\r\nHost: x\r\nAuthorization: Bea"
+    _through(proxy, head.encode())
+    _recorded(4)
+    for changes in ({}, {"body": "new"}):
+        with pytest.raises(owlpellet.ProxyError, match="ends within its headers"):
+            owlpellet.repeat_request(4, changes)
+
 
 def test_a_restarted_proxy_continues_the_history(
     tmp_path: Path, program: Path, shop: int, monkeypatch: pytest.MonkeyPatch

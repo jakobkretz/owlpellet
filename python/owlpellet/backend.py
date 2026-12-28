@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -35,6 +36,7 @@ _INCOMPLETE = (
     "the client stopped sending within the request",
     "the request is not complete",
 )
+_HEAD_END = re.compile(rb"\n\r?\n")
 
 
 @dataclass(frozen=True)
@@ -115,9 +117,13 @@ class Exchange:
         """The reason why this entry cannot be sent again as a request."""
         if self.request.method == "WEBSOCKET":
             return "This is a WebSocket message. Only the request that opened it can be repeated"
-        if not new_body and any(said in (self.note or "") for said in _INCOMPLETE):
-            return "The recorded request body is not complete. Give a new body, or send it yourself"
-        return None
+        if not any(said in (self.note or "") for said in _INCOMPLETE):
+            return None
+        if not _HEAD_END.search(self.request_raw or b""):
+            return "The recorded request ends within its headers. Send it yourself"
+        if new_body:
+            return None
+        return "The recorded request body is not complete. Give a new body, or send it yourself"
 
 
 @dataclass(frozen=True)

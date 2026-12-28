@@ -38,7 +38,7 @@ type exchange struct {
 	head                []byte // of the request
 	request             kept   // its body, exactly as sent
 	requestDone         bool
-	broken              bool // the client stopped sending within it
+	broken              bool // the client stopped sending within it, or nobody knows where it ends
 	pushed              bool // the target made it up, see framePush
 	headCut             bool // some header fields are missing
 	expects             bool // the client waits for "100 Continue" before it sends the body
@@ -262,9 +262,7 @@ func (h *http1) fromClient(p []byte, now time.Time) {
 			n := h.requestBody.take(p, func([]byte) {})
 			e.request.add(p[:n])
 			p = p[n:]
-			if h.requestBody.done {
-				h.requestEnded(now)
-			}
+			h.requestRead(now)
 			continue
 		}
 		before := len(e.head)
@@ -293,9 +291,17 @@ func (h *http1) fromClient(p []byte, now time.Time) {
 		}
 		e.method, e.path = requestLine(e.head)
 		e.expects = hasToken(values(e.head, "expect"), "100-continue")
-		if h.requestBody.done {
-			h.requestEnded(now)
-		}
+		h.requestRead(now)
+	}
+}
+
+// requestRead looks whether the request ends here.
+func (h *http1) requestRead(now time.Time) {
+	switch {
+	case h.requestBody.done:
+		h.requestEnded(now)
+	case h.requestBody.kind == untilClose: // it cannot be read, so nobody can say that a part is missing
+		h.sending.broken = true
 	}
 }
 

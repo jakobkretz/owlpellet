@@ -412,8 +412,12 @@ func TestAClientThatStopsWithinABodyGetsItsAnswer(t *testing.T) {
 		}
 	}
 	for _, e := range r.entries(6) {
-		if e.status != 400 || e.note != noteBroken {
-			t.Errorf("%d %q", e.status, e.note)
+		note := noteBroken
+		if strings.Contains(string(e.request), "zz") { // nobody can say where it ends
+			note = ""
+		}
+		if e.status != 400 || e.note != note {
+			t.Errorf("%q: %d %q", e.request, e.status, e.note)
 		}
 	}
 }

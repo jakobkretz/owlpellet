@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import re
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from enum import Enum
 from typing import Any
+from urllib.parse import urlencode
+from uuid import UUID
 
 import pytest
 
@@ -397,12 +401,45 @@ def test_another_type_makes_no_form_of_a_multipart_body() -> None:
 
 @pytest.mark.parametrize(
     "fields",
-    ["id=2", [["id", 2]], *({"id": wrong} for wrong in ({"a": 2}, [{"a": 2}], [[2]], [None], {2}))],
+    ["id=2", [["id", 2]], *({"id": wrong} for wrong in ({"a": 2}, [{"a": 2}], [[2]], [None]))],
 )
 def test_fields_of_the_wrong_kind_are_an_error(fields: Any) -> None:
     for change in ({"params": fields}, {"form": fields}):
         with pytest.raises(ProxyError, match="hold names and values"):
             _sent(_FORM_HEAD + b"\r\nid=1", **change)
+
+
+class _Role(str, Enum):  # noqa: UP042 - str() of a StrEnum would be its value
+    ADMIN = "an admin"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _Role.ADMIN,
+        "a b&c=ü%2B+/~",
+        b"\xff a",
+        UUID(int=1),
+        Decimal("1.50"),
+        date(2026, 1, 2),
+        1.0,
+        -3,
+        (1, "a", b"b"),
+        {2},
+        range(3),
+        [],
+        "",
+    ],
+)
+def test_fields_are_written_as_urlencode_writes_them(value: Any) -> None:
+    for name in ("new", "a b&c=ü", b"\xff", 7):
+        fields = {name: value}
+        written = "&".join(filter(None, ["id=1", urlencode(fields, doseq=True)])).encode()
+        sent = _sent(_FORM_HEAD + b"\r\nid=1", params=fields, form=fields)
+        assert sent.startswith(b"POST /a?" + written + b" HTTP/1.1\r\n"), (name, value)
+        assert sent.endswith(b"\r\n\r\n" + written), (name, value)
+    enums = {_Role.ADMIN: [_Role.ADMIN]}  # of these, urlencode writes the name
+    assert b"&an+admin=an+admin HTTP" in _sent(params=enums)
 
 
 def test_a_misspelled_change_is_an_error_not_an_unchanged_request() -> None:
@@ -502,8 +539,10 @@ def test_bytes_that_are_no_text_can_be_shown() -> None:
 
 def test_a_placeholder_in_a_parameter_is_not_encoded() -> None:
     changes = {"params": {"t": "{{key}} b"}}
-    kept = modified(_INFO, _RAW, changes, placeholders=re.compile(r"\{\{\w+\}\}"))
-    assert kept.url.endswith("t={{key}}+b")
+    for value in ("{{key}} b", b"{{key}} b"):
+        changed = {"params": {"t": value}}
+        kept = modified(_INFO, _RAW, changed, placeholders=re.compile(r"\{\{\w+\}\}"))
+        assert kept.url.endswith("t={{key}}+b")
     form = {"form": changes["params"]}
     kept = modified(_INFO, _FORM_HEAD + b"\r\n", form, placeholders=re.compile(r"\{\{\w+\}\}"))
     assert kept.request.body == "t={{key}}+b"

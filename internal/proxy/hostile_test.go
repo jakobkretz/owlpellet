@@ -35,6 +35,19 @@ func recorded(t *testing.T, reader func(*session) observer, turns ...string) []f
 	return found
 }
 
+func TestARequestWithoutAReadableEndIsNotCalledIncomplete(t *testing.T) {
+	const answer = "HTTP/1.1 400 Bad\r\nContent-Length: 0\r\n\r\n"
+	for _, turns := range [][]string{
+		{"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n", answer},
+		{"GET / HTTP/1.1\r\nA: " + strings.Repeat("a", headLimit), "", "a\r\n\r\n", answer},
+	} {
+		found := recorded(t, nil, turns...)
+		if len(found) != 1 || found[0].status != 400 || slices.Contains(found[0].notes, noteIncomplete) {
+			t.Errorf("%.60q: %d entries, %q", turns[0], len(found), found[0].notes)
+		}
+	}
+}
+
 func TestAnUnaskedChangeOfProtocolHidesNothing(t *testing.T) {
 	for _, protocol := range []string{"websocket", "h2c", "other"} {
 		found := recorded(t, nil,
