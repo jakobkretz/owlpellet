@@ -22,13 +22,14 @@ func TestHTTP2CarriesForbiddenHeadersAndNamesWhatItCannot(t *testing.T) {
 			}
 		}
 	})
-	request := "POST / HTTP/2\r\nhost: a\r\ntransfer-encoding: chunked\r\nconnection: x-real-ip\r\nno colon\r\n\r\n"
+	request := "POST / HTTP/2\r\nhost: a\r\ntransfer-encoding: chunked\r\nconnection: x-real-ip\r\nno colon\r\n:path: /admin\r\nX-Spaced : 1\r\nX-Usual: 1\r\n\r\n"
 	found, entries := sentTo(t, target, false, request, 5*time.Second, nil)
 	head := string(entries[0].request)
 	if !strings.Contains(head, "transfer-encoding: chunked") || !strings.Contains(head, "connection: x-real-ip") {
 		t.Errorf("sent %q", head)
 	}
-	if !strings.Contains(found.Note, `cannot carry the line "no colon"`) || found.Note != entries[0].note {
+	const wanted = `HTTP/2 cannot carry the line "no colon", so it was not sent; HTTP/2 cannot carry the line ":path: /admin", so it was not sent; the header "X-Spaced " was sent as "x-spaced"`
+	if found.Note != wanted || entries[0].note != wanted {
 		t.Errorf("%+v, in the history %q", found, entries[0].note)
 	}
 }

@@ -548,8 +548,23 @@ func TestTLSThatCannotBeOpenedPassesUnread(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 	c.Close()
-	if e := r.entries(1)[0]; e.method != "CONNECT" || !strings.Contains(e.note, "passed on unread") {
-		t.Errorf("%+v", e)
+	r.entries(1)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = r.tunnel(l.Addr().String())
+	l.Close() // so the second connection, the unread one, fails
+	fmt.Fprint(c, hello)
+	_, _ = io.ReadAll(c)
+	for i, want := range []string{"was passed on unread", "could not be passed on: dial tcp"} {
+		if e := r.entries(2)[i]; e.method != "CONNECT" || !strings.Contains(e.note, want) {
+			t.Errorf("%+v", e)
+		}
+	}
+	var unmarked int
+	if err := r.out.db.QueryRow("SELECT count(*) FROM exchanges WHERE NOT is_tls").Scan(&unmarked); err != nil || unmarked > 0 {
+		t.Errorf("%d entries say that there was no TLS, %v", unmarked, err)
 	}
 }
 

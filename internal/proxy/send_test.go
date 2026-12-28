@@ -88,7 +88,7 @@ func TestSendOverTLSAndHTTP2(t *testing.T) {
 	defer server.Close()
 	address := server.Listener.Addr().String()
 	for version, wanted := range map[string]string{"HTTP/2.0": "http2", "HTTP/1.1": "http1"} {
-		head := "POST /a?b=1 " + version + "\r\nhost: shop.test\r\ncontent-length: 300000\r\nx-long: " + strings.Repeat("h", 40_000) + "\r\n\r\n"
+		head := "POST /a?b=1 " + version + "\r\nhost: shop.test\r\ncontent-length: 300000\r\nx-long: " + strings.Repeat("h", 60_000) + "\r\n\r\n"
 		found, entries := sentTo(t, address, true, head+big, 10*time.Second, nil)
 		if !strings.Contains(strings.ToLower(string(found.Response)), "x-seen: "+strings.ToLower(version)+" shop.test 300000") {
 			t.Errorf("%s: %+.300s %s", version, found.Response, found.Error)

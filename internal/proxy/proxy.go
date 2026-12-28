@@ -143,6 +143,8 @@ func (p *proxy) serve(c *net.TCPConn) {
 	defer func() {
 		if to != nil {
 			to.close(noteClientLeft)
+			_ = c.SetWriteDeadline(time.Now().Add(p.linger))
+			<-to.gone // the end of an answer may still be on its way to a slow client
 		}
 		hangUp(c)
 	}()
@@ -279,8 +281,9 @@ func withoutProxyHeaders(head []byte) []byte {
 		// A line that starts with a space belongs to the header before it.
 		follows := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
 		if i == 0 || !follows {
-			name := bytes.ToLower(line)
-			dropped = i > 0 && (bytes.HasPrefix(name, []byte("proxy-connection:")) || bytes.HasPrefix(name, []byte("proxy-authorization:")))
+			name, _, found := strings.Cut(strings.ToLower(string(line)), ":")
+			name = strings.TrimSpace(name) // as values reads it
+			dropped = i > 0 && found && (name == "proxy-connection" || name == "proxy-authorization")
 		}
 		if !dropped {
 			out = append(out, line...)
@@ -354,6 +357,9 @@ func (p *proxy) answers(to *plainTarget, client *net.TCPConn) {
 
 func (t *plainTarget) send(b []byte) bool {
 	t.s.see(true, b)
+	if t.s.out.stopped.Load() {
+		return false
+	}
 	_, err := t.conn.Write(b)
 	return err == nil
 }
@@ -430,6 +436,9 @@ func (p *proxy) passBody(client peeked, to *plainTarget, head []byte, whole bool
 				p.halfClosed(to)
 			}
 			return false
+		}
+		if idle, _ := to.s.state(); idle && !to.ended.Load() && asksForAddress(ready) {
+			return true // the target refused the body before it was sent, so this is a new request
 		}
 		n := body.take(ready, func([]byte) {})
 		if !p.passOn(client, to, ready[:n]) {
@@ -617,9 +626,9 @@ func (p *proxy) passUnread(client *opening, agent, host string, port int, head [
 	said := client.said
 	s := p.out.session(agent, host, port, true)
 	s.mu.Lock()
-	s.reader = &sealed{s, &exchange{
+	s.reader = &sealed{s: s, e: &exchange{
 		protocol: "http1", method: "CONNECT", created: time.Now(), head: head,
-		notes: []string{problem.Error(), "the connection was passed on unread"},
+		notes: []string{problem.Error()},
 	}}
 	s.mu.Unlock()
 	target, err := p.dial(host, port)
@@ -632,6 +641,7 @@ func (p *proxy) passUnread(client *opening, agent, host string, port int, head [
 		s.end(false, err.Error())
 		return
 	}
+	s.see(true, said)
 	p.relay(s, client.peeked, target)
 }
 
@@ -686,6 +696,9 @@ func (p *proxy) pass(s *session, fromClient bool, to io.Writer, from io.Reader) 
 		if n > 0 {
 			// Recorded first: the answer to these bytes must not be seen before them.
 			s.see(fromClient, (*buffer)[:n])
+			if fromClient && s.out.stopped.Load() {
+				return false, net.ErrClosed // it may not be in the history
+			}
 			if _, writeErr := to.Write((*buffer)[:n]); writeErr != nil {
 				return false, writeErr
 			}

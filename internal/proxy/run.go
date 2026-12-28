@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -50,6 +53,16 @@ func Run(ctx context.Context, options Options) error {
 	p.upstream = options.Upstream
 	accept(l, p)
 	return out.close(10 * time.Second)
+}
+
+// UntilStopped is done when someone ends the program. Closing the terminal ends it too, unless
+// it was started to go on, as with nohup.
+func UntilStopped() (context.Context, context.CancelFunc) {
+	signals := []os.Signal{syscall.SIGTERM, syscall.SIGINT}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	return signal.NotifyContext(context.Background(), signals...)
 }
 
 func accept(l net.Listener, p *proxy) {

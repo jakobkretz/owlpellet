@@ -158,6 +158,14 @@ func TestHeadersDoNotGrowWithoutLimit(t *testing.T) {
 	if len(found) != 1 || len(found[0].answerHead) > 2*headLimit || !strings.Contains(strings.Join(found[0].notes, " "), "beginning of the headers") {
 		t.Errorf("%d entries, a head of %d bytes, %v", len(found), len(found[0].answerHead), found[0].notes)
 	}
+	many := []string{":method", "GET", ":path", "/"} // most of what counts is not in these letters
+	for range headLimit / 33 {
+		many = append(many, "a", "")
+	}
+	found = recorded(t, http2Reader, frame(frameHeaders, flagEndHeaders|flagEndStream, 1, fields(append(many, "last", "1")...)))
+	if notes := strings.Join(found[0].notes, " "); len(found[0].head) >= headLimit || !strings.Contains(notes, "beginning of the headers") {
+		t.Errorf("a head of %d bytes, %q", len(found[0].head), notes)
+	}
 }
 
 func TestAHugeMessageDoesNotHideTheNext(t *testing.T) {

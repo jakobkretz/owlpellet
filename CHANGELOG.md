@@ -17,6 +17,10 @@ Notable changes to owlpellet. While the version starts with 0, any version may c
 - Security: a target could fill the history with requests it made up (HTTP/2 server push), and they looked like those of the client. They are left out if the client does not accept them. Otherwise they are limited, have no agent, and a `note` says what they are.
 - Security: a target could hide a part of its answer from the history, with a header line that starts with a space or has one before its colon.
 - One failed TLS handshake no longer makes all later connections to a target use HTTP/1.1.
+- Security: a user name and password for the proxy could still reach a target, with a space before the colon of `Proxy-Authorization`, or after a target had refused a body (`Expect: 100-continue`). In the second case, the next request also went to the wrong target.
+- Closing the terminal ends the proxy like Ctrl-C, so what is open is recorded. A request that arrives while the proxy ends is not sent, as it would be missing in the history.
+- `owlpellet send` says in the `note` when it wrote the name of a header in another way for HTTP/2. A line without a name is left out and named, too.
+- A slow client that stops sending gets the whole answer. A TLS connection that could not be passed on and HTTP/2 headers that were cut have a `note`.
 
 ## 0.4.1 - 2026-12-27
 

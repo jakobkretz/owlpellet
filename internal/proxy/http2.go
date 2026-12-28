@@ -196,6 +196,9 @@ func (h *http2) frame(side *frames, isClient bool, kind, flags byte, stream uint
 	} else {
 		h.answerFields(side.stream, side.fields, now)
 	}
+	if e := h.streams[side.stream]; e != nil && side.size > headLimit {
+		e.headCut = true
+	}
 	if side.endStream {
 		h.ended(side.stream, isClient, now)
 	}
@@ -317,7 +320,7 @@ func (h *http2) ended(stream uint32, isClient bool, now time.Time) {
 func (h *http2) finish(stream uint32, now time.Time) {
 	e := h.streams[stream]
 	delete(h.streams, stream)
-	if len(e.head) >= headLimit || len(e.answerHead) >= headLimit {
+	if e.headCut || len(e.head) >= headLimit || len(e.answerHead) >= headLimit {
 		e.notes = append(e.notes, "only the beginning of the headers was recorded")
 	}
 	if e.answerEnd.IsZero() {

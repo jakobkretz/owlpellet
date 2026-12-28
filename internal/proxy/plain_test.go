@@ -232,6 +232,86 @@ func TestAnAnswerArrivesWholeWhenTheTargetStopsReading(t *testing.T) {
 	}
 }
 
+func TestASlowClientThatStopsSendingGetsTheWholeAnswer(t *testing.T) {
+	var p *proxy
+	startWith(t, func(made *proxy) { p = made })
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	narrow := net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
+		return c.Control(func(fd uintptr) { _ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 1<<10) })
+	}}
+	c, err := narrow.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	served, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = served.(*net.TCPConn).SetWriteBuffer(1 << 10)
+	go p.serve(served.(*net.TCPConn))
+	const size = 25_000 // it is recorded to its end while the last piece still waits for room
+	fmt.Fprintf(c, "GET http://%s HTTP/1.1\r\nHost: a\r\n\r\n", answering(t, strings.Repeat("x", size-1)))
+	time.Sleep(150 * time.Millisecond)
+	_ = c.(*net.TCPConn).CloseWrite()
+	time.Sleep(50 * time.Millisecond)
+	if got := bodies(t, c, 1); len(got) != size {
+		t.Errorf("%d of %d bytes came", len(got), size)
+	}
+}
+
+func TestAfterARefusalTheNextRequestReachesItsOwnHost(t *testing.T) {
+	const head, refusal = "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n"
+	refusing := raw(t, func(c *net.TCPConn) {
+		read(t, c, len("POST / HTTP/1.1\r\n"+head))
+		fmt.Fprint(c, refusal)
+		if more, _ := io.ReadAll(c); len(more) > 0 {
+			t.Errorf("the target that refused also got %q", more)
+		}
+	})
+	r := start(t)
+	c := r.dial()
+	fmt.Fprintf(c, "POST http://%s/ HTTP/1.1\r\n%s%s", refusing, credentials, head)
+	read(t, c, len(refusal))
+	fmt.Fprintf(c, "GET http://%s/next HTTP/1.1\r\nHost: b\r\n%s\r\n", answering(t, "b"), credentials)
+	if got := bodies(t, c, 1); got != "b/next" {
+		t.Errorf("%q", got)
+	}
+	r.entries(2)
+}
+
+func TestAfterTheStopNothingIsSentUnrecorded(t *testing.T) {
+	got := make(chan string, 9)
+	address := raw(t, func(c *net.TCPConn) {
+		for b := make([]byte, 1000); ; {
+			n, err := c.Read(b)
+			if err != nil {
+				return
+			}
+			got <- string(b[:n])
+		}
+	})
+	r := start(t)
+	clients := []*net.TCPConn{r.dial(), r.tunnel(address)}
+	for _, c := range clients {
+		fmt.Fprintf(c, "GET http://%s/1 HTTP/1.1\r\n\r\n", address)
+		<-got
+	}
+	r.out.stopped.Store(true)
+	for _, c := range clients {
+		fmt.Fprintf(c, "GET http://%s/2 HTTP/1.1\r\n\r\n", address)
+	}
+	select {
+	case sent := <-got:
+		t.Errorf("%q", sent)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 func TestAClientThatStopsWithinABodyGetsItsAnswer(t *testing.T) {
 	address := raw(t, func(c *net.TCPConn) {
 		_, _ = io.Copy(io.Discard, c)

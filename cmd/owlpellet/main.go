@@ -14,15 +14,12 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"log"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime/debug"
-	"syscall"
 
 	"github.com/jakobkretz/owlpellet/internal/proxy"
 )
@@ -68,7 +65,7 @@ func main() {
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(512 << 20)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	ctx, stop := proxy.UntilStopped()
 	defer stop()
 	options := proxy.Options{Listen: *listen, History: *history, Authority: *folder, Upstream: *upstream, FirstID: *first}
 	if err := proxy.Run(ctx, options); err != nil {

@@ -113,7 +113,7 @@ type recorder struct {
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
-	stopped  bool
+	stopped  atomic.Bool // set before the sessions end: what is not recorded is not sent
 }
 
 // openHistory opens the file, and makes it and its tables when they are missing.
@@ -197,7 +197,7 @@ func (r *recorder) session(agent, host string, port int, isTLS bool) *session {
 	s.reader = &http1{s: s}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s.over = r.stopped
+	s.over = r.stopped.Load()
 	r.sessions[s] = struct{}{}
 	return s
 }
@@ -210,8 +210,8 @@ func (r *recorder) forget(s *session) {
 
 // close records what is unfinished and waits until everything is stored.
 func (r *recorder) close(limit time.Duration) error {
+	r.stopped.Store(true)
 	r.mu.Lock()
-	r.stopped = true
 	open := make([]*session, 0, len(r.sessions))
 	for s := range r.sessions {
 		open = append(open, s)

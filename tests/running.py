@@ -44,6 +44,8 @@ def build_proxy(folder: Path) -> Path:
 class Running:
     """A proxy with its history. ``environment`` lets owlpellet's Python side find both."""
 
+    process: subprocess.Popen[bytes]
+
     def __init__(self, folder: Path, program: Path, port: int, upstream: str) -> None:
         self.port, self.history = port, folder / "history.db"
         self.environment = {
@@ -87,7 +89,7 @@ def running_proxy(
     folder.mkdir(exist_ok=True)
     proxy = Running(folder, program, free_port(), upstream)
     with (folder / "proxy.log").open("wb") as log:
-        process = subprocess.Popen(  # noqa: S603
+        proxy.process = process = subprocess.Popen(  # noqa: S603
             [
                 *(str(program), "-listen", f"127.0.0.1:{proxy.port}"),
                 *("-history", str(proxy.history), "-ca", str(folder / "ca")),

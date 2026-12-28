@@ -6,7 +6,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -57,6 +60,26 @@ func TestAStopWithoutRoomIsAnError(t *testing.T) {
 	r.out.session("", "a", 1, false).finish(&exchange{method: "GET", path: "/"})
 	if err := r.out.close(200 * time.Millisecond); err == nil || !strings.Contains(err.Error(), "could not be recorded: ") {
 		t.Errorf("%v", err)
+	}
+}
+
+func TestAProgramCanOutliveItsTerminal(t *testing.T) {
+	for ignored := range 2 {
+		if ignored == 1 {
+			signal.Ignore(syscall.SIGHUP) // as nohup does
+			defer signal.Reset(syscall.SIGHUP)
+			defer signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP) // Reset alone leaves it ignored
+		}
+		ctx, release := UntilStopped()
+		_ = syscall.Kill(syscall.Getpid(), syscall.SIGHUP)
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+		if goesOn := ctx.Err() == nil; goesOn != (ignored == 1) {
+			t.Errorf("ignored: %d, goes on: %v", ignored, goesOn)
+		}
+		release()
 	}
 }
 

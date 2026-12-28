@@ -10,12 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os/signal"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	framing2 "golang.org/x/net/http2"
@@ -175,7 +173,7 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 	end := time.AfterFunc(limit, func() { conn.Close() })
 	defer end.Stop()
 	// Whoever stops the program now still gets an entry: the target may have the request.
-	stopped, release := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	stopped, release := UntilStopped()
 	defer release()
 	defer context.AfterFunc(stopped, func() { conn.Close() })()
 	reason := func(err error, elapsed time.Duration) string {
@@ -313,16 +311,19 @@ func requestFieldsOf(head []byte, scheme string, differs func(string)) []hpack.H
 	authority := ""
 	var others []hpack.HeaderField
 	for i, line := range strings.Split(string(head), "\n") {
-		name, value, ok := strings.Cut(strings.TrimRight(line, "\r"), ":")
-		name = strings.ToLower(strings.TrimSpace(name))
+		written, value, ok := strings.Cut(strings.TrimRight(line, "\r"), ":")
+		name := strings.ToLower(strings.TrimSpace(written))
 		if i == 0 {
 			continue
 		}
-		if !ok {
+		if !ok || name == "" {
 			if strings.TrimSpace(line) != "" {
 				differs(fmt.Sprintf("HTTP/2 cannot carry the line %.80q, so it was not sent", strings.TrimRight(line, "\r")))
 			}
 			continue
+		}
+		if len(name) != len(written) {
+			differs(fmt.Sprintf("the header %.80q was sent as %.80q", written, name))
 		}
 		value = strings.Trim(value, " \t")
 		if name == "host" && authority == "" {

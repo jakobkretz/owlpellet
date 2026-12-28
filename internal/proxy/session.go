@@ -40,6 +40,7 @@ type exchange struct {
 	requestDone         bool
 	broken              bool // the client stopped sending within it
 	pushed              bool // the target made it up, see framePush
+	headCut             bool // some header fields are missing
 	expects             bool // the client waits for "100 Continue" before it sends the body
 
 	answerStart, answerEnd time.Time
@@ -167,13 +168,19 @@ func (s *session) finish(e *exchange) {
 
 // sealed is a connection that could not be opened. Only that it was there is recorded.
 type sealed struct {
-	s *session
-	e *exchange
+	s      *session
+	e      *exchange
+	passed bool // whether the target got anything of it
 }
 
-func (*sealed) fromClient([]byte, time.Time) {}
-func (*sealed) fromTarget([]byte, time.Time) {}
-func (c *sealed) closed(bool, string, time.Time) {
+func (c *sealed) fromClient([]byte, time.Time) { c.passed = true }
+func (*sealed) fromTarget([]byte, time.Time)   {}
+func (c *sealed) closed(_ bool, reason string, _ time.Time) {
+	note := "the connection was passed on unread"
+	if !c.passed {
+		note = "the connection could not be passed on: " + reason
+	}
+	c.e.notes = append(c.e.notes, note)
 	c.s.finish(c.e)
 }
 

@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 import re
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -335,8 +336,9 @@ def test_a_restarted_proxy_continues_the_history(
     assert paths == ["/one", "/two"]
 
 
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGHUP])
 def test_what_is_open_when_the_proxy_ends_is_recorded(
-    tmp_path: Path, program: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, program: Path, monkeypatch: pytest.MonkeyPatch, stop: signal.Signals
 ) -> None:
     with socket.create_server(("127.0.0.1", 0)) as silent:
         with running_proxy(tmp_path, program) as proxy:
@@ -346,6 +348,8 @@ def test_what_is_open_when_the_proxy_ends_is_recorded(
             client.sendall(f"GET {address} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
             target, _ = silent.accept()
             assert target.recv(100).startswith(b"GET /open ")
+            proxy.process.send_signal(stop)
+            assert proxy.process.wait(20) == 0
         with client, target:
             assert owlpellet.list_requests("path=/open -status:*").total == 1
     assert owlpellet.view_request(1).note == "the proxy stopped before the exchange ended"
