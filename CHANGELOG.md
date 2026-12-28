@@ -5,6 +5,18 @@ Notable changes to owlpellet. While the version starts with 0, any version may c
 ## Unreleased
 
 - `repeat_request` changes the fields of a form body with `form`. `params` changes only the address, so a field of the body kept its old value without a word. `params` and `form` refuse values that they cannot write, such as an object.
+- When the history cannot be written, for example because the disk is full, the proxy refuses new connections with status 502 and the reason, and keeps what it has until there is room. Before, entries were lost with only a line in the log. A proxy that ends without room exits with status 1.
+- `owlpellet send` records a request that was stopped while it waited for the answer. With more than one answer, it returns the one to the request, not the one that was complete first.
+- A request is not repeated without its body when the client stopped within it or the target could not be reached.
+- `response_summary` shows each value of a header that is there more than once, one per line. Before, it showed only the last `Set-Cookie`.
+- A changed cookie also replaces a second one of its name, and a changed header also the lines it goes on in. Before, the old value was sent along.
+- The search refuses an unknown field with a `-` in its name, such as `status-code>=500`, which found nothing before. A text such as `user-id=5` now needs double quotes.
+- `scope_rules` refuses an unknown `action`. Before, `"Update"` deleted the filter.
+- WebSocket messages and requests that arrive in one packet keep their order in the history.
+- A response that was packed more than once is unpacked. A body that cannot be unpacked has a `note`.
+- Security: a target could fill the history with requests it made up (HTTP/2 server push), and they looked like those of the client. They are left out if the client does not accept them. Otherwise they are limited, have no agent, and a `note` says what they are.
+- Security: a target could hide a part of its answer from the history, with a header line that starts with a space or has one before its colon.
+- One failed TLS handshake no longer makes all later connections to a target use HTTP/1.1.
 
 ## 0.4.1 - 2026-12-27
 

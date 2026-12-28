@@ -178,6 +178,9 @@ def test_sitemap_and_scopes(proxy: Running, shop: int) -> None:
         "update", scope_id=made.id, scope_name="b", allowlist=["b.*"], denylist=["c.*"]
     )
     assert (changed.name, changed.allowlist, changed.denylist) == ("b", ["b.*"], ["c.*"])
+    wrong: Any = "Update"
+    with pytest.raises(owlpellet.ProxyError, match="get, list, create, update, delete"):
+        owlpellet.scope_rules(wrong, scope_id=made.id, scope_name="b")
     assert owlpellet.scope_rules("get", scope_id=made.id) == changed
     assert owlpellet.scope_rules("list") == [changed]
     owlpellet.scope_rules("delete", scope_id=made.id)
@@ -196,6 +199,10 @@ def test_a_dead_target_is_no_answer(proxy: Running) -> None:
     replay = owlpellet.repeat_request(row.request.id)
     assert not replay.ok
     assert "refused" in (replay.error or "")
+    _browse(proxy, dead, "/", body="a=1")  # nobody has read this body
+    _recorded(3)
+    with pytest.raises(owlpellet.ProxyError, match="not complete"):
+        owlpellet.repeat_request(3)
 
 
 def test_exactly_these_bytes_are_sent(proxy: Running, shop: int) -> None:
@@ -307,6 +314,12 @@ def test_a_request_recorded_in_part_is_not_repeated(proxy: Running, shop: int) -
         owlpellet.repeat_request(1)
     assert owlpellet.repeat_request(1, {"body": "short"}).ok
 
+    half = f"POST http://127.0.0.1:{shop}/ HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nhalf"
+    _through(proxy, half.encode())
+    _recorded(3)
+    with pytest.raises(owlpellet.ProxyError, match="not complete"):
+        owlpellet.repeat_request(3)
+
 
 def test_a_restarted_proxy_continues_the_history(
     tmp_path: Path, program: Path, shop: int, monkeypatch: pytest.MonkeyPatch
@@ -320,6 +333,22 @@ def test_a_restarted_proxy_continues_the_history(
         _recorded(2)
     paths = [row.request.path for row in owlpellet.list_requests(sort_order="asc").rows]
     assert paths == ["/one", "/two"]
+
+
+def test_what_is_open_when_the_proxy_ends_is_recorded(
+    tmp_path: Path, program: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        with running_proxy(tmp_path, program) as proxy:
+            _use(monkeypatch, proxy)
+            client = socket.create_connection(("127.0.0.1", proxy.port))
+            address = f"http://127.0.0.1:{silent.getsockname()[1]}/open"
+            client.sendall(f"GET {address} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            target, _ = silent.accept()
+            assert target.recv(100).startswith(b"GET /open ")
+        with client, target:
+            assert owlpellet.list_requests("path=/open -status:*").total == 1
+    assert owlpellet.view_request(1).note == "the proxy stopped before the exchange ended"
 
 
 def test_ids_begin_where_they_are_told_to_and_never_go_back(
@@ -477,6 +506,7 @@ def test_a_wrong_call_does_not_end_the_service(
     assert "no call record" in ask(serve, "record")["error"]
     assert "sort_by is one of" in ask(serve, "list_requests", sort_by="status")["error"]
     assert "TypeError" in ask(serve, "list_requests", wrong=1)["error"]
+    assert "AttributeError" in ask(serve, "list_requests", filter_=["a"])["error"]
     assert "KeyError" in ask(serve, "replay")["error"]
     assert ask(serve, "list_requests")["result"]["total"] == 0
 

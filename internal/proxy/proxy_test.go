@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -162,6 +163,7 @@ func TestOddRequestsPassUnchanged(t *testing.T) {
 		"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n1;ext=1\r\na\r\n0\r\nTrailer: 1\r\n\r\nGET /smuggled HTTP/1.1\r\nX: ",
 		"FOO  /d  HTTP/9.9\r\n\r\n",
 		"POST /e HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc",
+		"POST /f HTTP/1.1\r\nHost: x\r\n Content-Length: 3\r\n\r\nabc",
 	}
 	r := start(t)
 	for _, request := range requests {
@@ -317,13 +319,19 @@ func TestTargetProblemsReachTheClientAndTheHistory(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 	c = r.dial()
+	fmt.Fprint(c, "POST http://127.0.0.1:1/body HTTP/1.1\r\nContent-Length: 3\r\n\r\na=1")
+	if got, _ := io.ReadAll(c); !strings.HasPrefix(string(got), "HTTP/1.1 502") || strings.Contains(string(got), "recorded") {
+		t.Errorf("%q", got)
+	}
+	r.entries(2)
+	c = r.dial()
 	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\n\r\n", r.address)
 	if got, _ := io.ReadAll(c); !strings.Contains(string(got), "does not connect to itself") {
 		t.Errorf("%q", got)
 	}
-	for i, want := range []string{"GET /y dial", "CONNECT " + r.address + " the proxy"} {
-		e := r.entries(2)[i]
-		if got := e.method + " " + e.path + " " + e.note; !strings.HasPrefix(got, want) || e.status != -1 {
+	for i, want := range []string{"GET /y dial.*refused", "POST /body dial.*refused; " + cutNote(0), "CONNECT " + r.address + " the proxy.*itself"} {
+		e := r.entries(3)[i]
+		if got := e.method + " " + e.path + " " + e.note; !regexp.MustCompile("^"+want+"$").MatchString(got) || e.status != -1 {
 			t.Errorf("%q instead of %q", got, want)
 		}
 	}
@@ -413,12 +421,22 @@ func TestABodyAfterAnEarlySuccessBelongsToItsRequest(t *testing.T) {
 }
 
 func TestOneBrokenHandshakeDoesNotMakeATargetOld(t *testing.T) {
+	t.Run("a reset, as from a busy server", func(t *testing.T) { brokenOnce(t, func(c *net.TCPConn) { _ = c.SetLinger(0) }) })
+	t.Run("the alert internal_error", func(t *testing.T) {
+		brokenOnce(t, func(c *net.TCPConn) {
+			_, _ = c.Read(make([]byte, 5000))
+			fmt.Fprint(c, "\x15\x03\x03\x00\x02\x02\x50")
+		})
+	})
+}
+
+func brokenOnce(t *testing.T, breaks func(*net.TCPConn)) {
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "ok") }))
 	defer target.Close()
 	var tries atomic.Int32
 	address := raw(t, func(c *net.TCPConn) {
 		if tries.Add(1) == 1 {
-			_ = c.SetLinger(0) // a reset, as from a busy server
+			breaks(c)
 			return
 		}
 		to, err := net.Dial("tcp", target.Listener.Addr().String())

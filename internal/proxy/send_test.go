@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -172,6 +173,37 @@ func TestSendReportsWhyNoAnswerCame(t *testing.T) {
 	}
 	if found, _ = sentTo(t, "127.0.0.1:1", false, request, time.Second, nil); !strings.Contains(found.Error, "itself") && !strings.Contains(found.Error, "refused") {
 		t.Errorf("the proxy itself: %+v", found)
+	}
+}
+
+func TestASendThatIsStoppedLeavesAnEntry(t *testing.T) {
+	for version, frames := range map[string]int{"HTTP/1.1": 0, "HTTP/2": 100} {
+		request := "GET /slow " + version + "\r\nhost: a\r\n\r\n"
+		target := raw(t, func(c *net.TCPConn) {
+			read(t, c, min(len(request), len(preface)+frames))
+			_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM) // send waits, so this ends only that
+			_, _ = io.Copy(io.Discard, c)
+		})
+		found, entries := sentTo(t, target, false, request, 5*time.Second, nil)
+		if found.Error != "stopped before the answer was complete; the request may have reached the target" || found.ElapsedMS > 3000 {
+			t.Errorf("%s: %+v", version, found)
+		}
+		if len(entries) != 1 || entries[0].path != "/slow" {
+			t.Errorf("%s: %+v", version, entries)
+		}
+	}
+}
+
+func TestTheAnswerToTheRequestComesFirst(t *testing.T) {
+	target := raw(t, func(c *net.TCPConn) {
+		_, _ = bufio.NewReader(c).ReadString('\n')
+		_, _ = io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno"+strings.Repeat("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged", maxExchanges+1))
+		_, _ = io.Copy(io.Discard, c)
+	})
+	// The body is not complete, so this exchange ends after the answers that nobody asked for.
+	found, entries := sentTo(t, target, false, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc", 5*time.Second, nil)
+	if !strings.HasPrefix(string(found.Response), "HTTP/1.1 403") || len(entries) != maxExchanges || entries[0].status != 403 || !strings.Contains(found.Note, "; 2 more were not recorded") {
+		t.Errorf("%+v, %d entries", found, len(entries))
 	}
 }
 

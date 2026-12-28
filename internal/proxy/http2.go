@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/net/http2/hpack"
@@ -16,6 +17,7 @@ const (
 	frameData         = 0
 	frameHeaders      = 1
 	frameReset        = 3
+	frameSettings     = 4
 	framePush         = 5
 	frameContinuation = 9
 
@@ -23,6 +25,9 @@ const (
 	flagEndHeaders = 0x4
 	flagPadded     = 0x8
 	flagPriority   = 0x20
+	flagAck        = 0x1
+
+	settingPush = 2
 
 	maxTable   = 1 << 16
 	maxStreams = 1000 // from which on promised streams are no longer recorded
@@ -33,7 +38,8 @@ type http2 struct {
 	s              *session
 	client, target *frames
 	streams        map[uint32]*exchange
-	noPush         bool // the target was told not to promise streams
+	noPush         bool // the client does not take promised streams
+	promised       int  // size of all their fields
 }
 
 // frames cuts what one side sends into frames.
@@ -144,6 +150,13 @@ func (h *http2) frame(side *frames, isClient bool, kind, flags byte, stream uint
 			h.finish(stream, now)
 		}
 		return
+	case frameSettings:
+		for ; isClient && flags&flagAck == 0 && len(body) >= 6; body = body[6:] {
+			if binary.BigEndian.Uint16(body) == settingPush {
+				h.noPush = binary.BigEndian.Uint32(body[2:]) == 0
+			}
+		}
+		return
 	case frameHeaders, framePush:
 		if flags&flagPadded != 0 {
 			body = body[1 : len(body)-int(body[0])]
@@ -174,23 +187,33 @@ func (h *http2) frame(side *frames, isClient bool, kind, flags byte, stream uint
 	if err := side.table.Close(); err != nil {
 		panic(err)
 	}
-	if side.isPush && (side.stream%2 != 0 || h.streams[side.stream] != nil || len(h.streams) >= maxStreams) {
-		return // it may not pass itself off as a request of the client
-	}
-	if side.isPush && h.noPush {
+	if side.isPush {
+		h.promise(side, now)
 		return
 	}
-	if isClient || side.isPush {
+	if isClient {
 		h.requestFields(side.stream, side.fields, now)
 	} else {
 		h.answerFields(side.stream, side.fields, now)
 	}
-	if side.isPush {
-		h.ended(side.stream, true, now)
-	}
 	if side.endStream {
 		h.ended(side.stream, isClient, now)
 	}
+}
+
+// promise records a request that the target makes up, to send an answer nobody asked for. It
+// may not pass itself off as one of the client, and a few bytes must not fill the history.
+func (h *http2) promise(side *frames, now time.Time) {
+	if h.noPush || h.promised > headLimit || side.stream%2 != 0 || h.streams[side.stream] != nil || len(h.streams) >= maxStreams {
+		return
+	}
+	h.requestFields(side.stream, side.fields, now)
+	e := h.streams[side.stream]
+	e.pushed, e.notes = true, []string{"the target made up this request (server push), the client did not send it"}
+	if h.promised += side.size; h.promised > headLimit {
+		e.notes = append(e.notes, "those after it on this connection were not recorded")
+	}
+	h.ended(side.stream, true, now)
 }
 
 func (h *http2) requestFields(stream uint32, fields []hpack.HeaderField, now time.Time) {
@@ -198,7 +221,7 @@ func (h *http2) requestFields(stream uint32, fields []hpack.HeaderField, now tim
 		e.head = insertFields(e.head, fields)
 		return
 	}
-	e := &exchange{protocol: "http2", created: now}
+	e := &exchange{protocol: "http2", created: h.s.begins(now)}
 	var host string
 	var others []hpack.HeaderField
 	var hosts []string
@@ -245,6 +268,7 @@ func (h *http2) answerFields(stream uint32, fields []hpack.HeaderField, now time
 		return
 	}
 	status := 0
+	var encodings []string
 	var others []hpack.HeaderField
 	for _, f := range fields {
 		if f.Name == ":status" {
@@ -252,14 +276,14 @@ func (h *http2) answerFields(stream uint32, fields []hpack.HeaderField, now time
 			continue
 		}
 		if f.Name == "content-encoding" {
-			e.encoding = f.Value
+			encodings = append(encodings, f.Value)
 		}
 		others = append(others, f)
 	}
 	if status >= 100 && status < 200 {
 		return
 	}
-	e.status, e.answerStart = status, now
+	e.status, e.answerStart, e.encoding = status, now, strings.Join(encodings, ",")
 	e.answerHead = insertFields([]byte(fmt.Sprintf("HTTP/2.0 %d \r\n\r\n", status)), others)
 }
 

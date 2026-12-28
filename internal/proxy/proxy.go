@@ -82,6 +82,9 @@ type peeked struct {
 func (p peeked) Read(b []byte) (int, error) { return p.r.Read(b) }
 
 func (p *proxy) dial(host string, port int) (*net.TCPConn, error) {
+	if problem := p.out.trouble.Load(); problem != nil {
+		return nil, fmt.Errorf("the history cannot be written: %w", problem)
+	}
 	address := net.JoinHostPort(host, strconv.Itoa(port))
 	c, err := net.DialTimeout("tcp", cmp.Or(p.upstream, address), connectTime)
 	if err != nil {
@@ -172,7 +175,11 @@ func (p *proxy) serve(c *net.TCPConn) {
 		if to == nil || to.s.host != host || to.s.port != port || to.s.agent != agent {
 			to = p.leave(to)
 			if to, err = p.plain(c, agent, host, port); err != nil {
-				p.failed(agent, host, port, false, out, err)
+				problem := err
+				if !requestFraming(out).done { // its body is not read any more
+					problem = fmt.Errorf("%w; %s", err, cutNote(0))
+				}
+				p.failed(agent, host, port, false, out, problem)
 				refuse(c, "502 Bad Gateway", err.Error())
 				return
 			}
@@ -305,6 +312,9 @@ func refuse(c net.Conn, status, problem string) {
 
 // failed records a request that did not reach its target.
 func (p *proxy) failed(agent, host string, port int, isTLS bool, request []byte, problem error) {
+	if p.out.trouble.Load() != nil {
+		return // it would wait for the history, and the client with it
+	}
 	s := p.out.session(agent, host, port, isTLS)
 	if len(request) > 0 {
 		s.see(true, request)
@@ -641,13 +651,15 @@ func (p *proxy) relay(s *session, clientSide, targetSide halfCloser) {
 		client.limit()
 	}()
 	written, err := p.pass(s, true, target, client)
+	if err == nil {
+		s.clientStopped() // before the target learns of it, as its answer can come at once
+	}
 	switch {
 	case !written:
 		// The target takes no more, but it may have answered before it stopped.
 		target.limit()
 		go discard(clientSide) // not the patient one, which would wait longer than hangUp
 	case err == nil && target.CloseWrite() == nil:
-		s.clientStopped()
 		target.limit()
 	default:
 		s.end(false, noteClientLeft)

@@ -39,6 +39,7 @@ type exchange struct {
 	request             kept   // its body, exactly as sent
 	requestDone         bool
 	broken              bool // the client stopped sending within it
+	pushed              bool // the target made it up, see framePush
 	expects             bool // the client waits for "100 Continue" before it sends the body
 
 	answerStart, answerEnd time.Time
@@ -72,9 +73,19 @@ type session struct {
 	mu     sync.Mutex
 	reader observer
 	over   bool
+	newest time.Time // when the last entry began
 	// Whether the target has said anything, and whether both sides left HTTP/1.
 	spoke, switched bool
 	answered        chan struct{} // gets a value when the target has said something
+}
+
+// begins is the time of a new entry. What came in one packet keeps its order in the history.
+func (s *session) begins(now time.Time) time.Time {
+	if now.UnixMicro() <= s.newest.UnixMicro() {
+		now = s.newest.Add(time.Microsecond)
+	}
+	s.newest = now
+	return now
 }
 
 // state says whether every request has its answer.
@@ -147,7 +158,11 @@ func (s *session) clientStopped() {
 }
 
 func (s *session) finish(e *exchange) {
-	s.out.finished <- finished{s.host, s.port, s.isTLS, e, origin{agent: s.agent}}
+	from := origin{agent: s.agent}
+	if e.pushed {
+		from.agent = ""
+	}
+	s.out.finished <- finished{s.host, s.port, s.isTLS, e, from}
 }
 
 // sealed is a connection that could not be opened. Only that it was there is recorded.
@@ -206,12 +221,13 @@ func (h *http1) fromClient(p []byte, now time.Time) {
 				p = p[1:]
 				continue
 			}
-			h.sending = &exchange{protocol: "http1", created: now}
+			created := h.s.begins(now)
+			h.sending = &exchange{protocol: "http1", created: created}
 			if begun := h.answering; begun != nil && len(h.waiting) == 0 {
 				// The answer began before the request. The client takes it for the answer to this one.
 				*h.sending = *begun
 				e := h.sending
-				e.created, e.requestDone, e.requestEnd = now, false, time.Time{}
+				e.created, e.requestDone, e.requestEnd = created, false, time.Time{}
 				e.notes = []string{"the answer began before the request"}
 				h.answering = e
 			}
@@ -285,7 +301,7 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 				h.answering = h.waiting[0]
 			} else {
 				// The target saw one more request than was read here, as after request smuggling.
-				h.answering = &exchange{protocol: "http1", created: now, requestDone: true, requestEnd: now, notes: []string{"the target sent this answer without a request of its own"}}
+				h.answering = &exchange{protocol: "http1", created: h.s.begins(now), requestDone: true, requestEnd: now, notes: []string{"the target sent this answer without a request of its own"}}
 			}
 			h.answerHead, h.partHead = false, nil
 			h.answering.answerStart = now
@@ -392,7 +408,7 @@ func (h *http1) switched(e *exchange, rest []byte, now time.Time) {
 		h.s.reader = next
 	default:
 		h.s.finish(e)
-		other := &exchange{protocol: "http1", method: e.method, path: e.path, created: now, requestDone: true, requestEnd: now, answerStart: now, status: e.status, notes: []string{"what followed the change of protocol"}}
+		other := &exchange{protocol: "http1", method: e.method, path: e.path, created: h.s.begins(now), requestDone: true, requestEnd: now, answerStart: now, status: e.status, notes: []string{"what followed the change of protocol"}}
 		h.s.reader = &http1{s: h.s, begun: true, waiting: []*exchange{other},
 			sending: other, requestHead: true, requestBody: framing{kind: untilClose},
 			answering: other, answerHead: true, answerBody: framing{kind: untilClose}}
@@ -460,6 +476,7 @@ func statusOf(head []byte) int {
 	return 0
 }
 
-func cutNote(what string) string {
-	return fmt.Sprintf("only the first %d bytes of the %s were recorded", bodyLimit, what)
+// cutNote is also read by why_not_repeatable in python/owlpellet/backend.py.
+func cutNote(recorded int) string {
+	return fmt.Sprintf("only the first %d bytes of the request body were recorded", recorded)
 }

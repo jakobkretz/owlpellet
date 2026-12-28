@@ -142,14 +142,37 @@ func headEnd(head []byte, from int) int {
 
 // values returns the values of a header in the order they were sent.
 func values(head []byte, name string) []string {
+	isAnswer := bytes.HasPrefix(head, []byte("HTTP/"))
 	var found []string
+	ours := false
 	for i, line := range strings.Split(string(head), "\n") {
+		if i > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) {
+			if ours { // the header before it goes on
+				found[len(found)-1] = strings.TrimSpace(found[len(found)-1] + " " + strings.TrimSpace(line))
+			}
+			continue
+		}
 		key, value, ok := strings.Cut(line, ":")
-		if i > 0 && ok && strings.EqualFold(strings.TrimSpace(key), name) {
+		if !isAnswer { // some servers read "Name : value", clients skip it
+			key = strings.TrimSpace(key)
+		}
+		if ours = i > 0 && ok && strings.EqualFold(key, name); ours {
 			found = append(found, strings.TrimSpace(value))
 		}
 	}
 	return found
+}
+
+// isOdd says that programs read the lines of a head in different ways: one of them starts
+// with a space, or has one before its colon.
+func isOdd(head []byte) bool {
+	_, lines, _ := bytes.Cut(head, []byte("\n"))
+	for line := range bytes.SplitSeq(lines, []byte("\n")) {
+		if name, _, _ := bytes.Cut(line, []byte(":")); bytes.ContainsAny(name, " \t") {
+			return true
+		}
+	}
+	return false
 }
 
 func hasToken(values []string, token string) bool {
@@ -183,14 +206,15 @@ func isChunked(encodings []string) bool {
 func requestFraming(head []byte) framing {
 	encodings, lengths := values(head, "transfer-encoding"), values(head, "content-length")
 	n, ok := lengthOf(lengths)
+	even := !isOdd(head)
 	switch {
 	case isChunked(encodings):
 		plain := len(encodings) == 1 && encodings[0] == "chunked"
-		return framing{kind: chunked, clear: plain && len(lengths) == 0}
+		return framing{kind: chunked, clear: even && plain && len(lengths) == 0}
 	case ok && n > 0:
-		return framing{kind: fixedLength, left: n, clear: len(lengths) == 1 && len(encodings) == 0}
+		return framing{kind: fixedLength, left: n, clear: even && len(lengths) == 1 && len(encodings) == 0}
 	}
-	return framing{kind: noBody, done: true, clear: len(encodings) == 0 && (len(lengths) == 0 || ok && len(lengths) == 1)}
+	return framing{kind: noBody, done: true, clear: even && len(encodings) == 0 && (len(lengths) == 0 || ok && len(lengths) == 1)}
 }
 
 func responseFraming(head []byte, status int, method string) framing {

@@ -3,16 +3,19 @@ package proxy
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os/signal"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	framing2 "golang.org/x/net/http2"
@@ -137,10 +140,13 @@ func (p *proxy) send(host string, port int, isTLS bool, request []byte, limit ti
 	var collecting sync.WaitGroup
 	collecting.Go(func() {
 		for e := range p.out.finished {
-			if len(exchanges) < maxExchanges {
-				exchanges = append(exchanges, e)
+			if len(e.head) > 0 && len(exchanges) > 0 && len(exchanges[0].head) == 0 {
+				exchanges = slices.Insert(exchanges, 0, e) // an answer nobody asked for can end before it
 			} else {
-				left++
+				exchanges = append(exchanges, e)
+			}
+			if len(exchanges) > maxExchanges {
+				exchanges, left = exchanges[:maxExchanges], left+1
 			}
 		}
 	})
@@ -168,13 +174,23 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 	// Closing ends everything that waits, also a write to a target that does not read.
 	end := time.AfterFunc(limit, func() { conn.Close() })
 	defer end.Stop()
+	// Whoever stops the program now still gets an entry: the target may have the request.
+	stopped, release := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer release()
+	defer context.AfterFunc(stopped, func() { conn.Close() })()
+	reason := func(err error, elapsed time.Duration) string {
+		if stopped.Err() != nil {
+			return "stopped before the answer was complete; the request may have reached the target"
+		}
+		return reasonOf(err, limit, elapsed)
+	}
 	if protocol == "h2" {
 		next := newHTTP2(s)
-		next.client.skip, next.noPush = len(preface), true
+		next.client.skip = len(preface)
 		s.reader = next
 		err = sendHTTP2(&watched{conn, s}, request, isTLS, differs)
 		elapsed := time.Since(begun)
-		s.end(err == nil, reasonOf(err, limit, elapsed))
+		s.end(err == nil, reason(err, elapsed))
 		return elapsed
 	}
 	if wantsHTTP2(request) {
@@ -201,7 +217,7 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 		s.end(false, "")
 		return elapsed
 	}
-	s.end(errors.Is(err, io.EOF) && elapsed < limit, reasonOf(err, limit, elapsed))
+	s.end(errors.Is(err, io.EOF) && elapsed < limit, reason(err, elapsed))
 	return elapsed
 }
 

@@ -34,9 +34,10 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - An HTTP/2 request is written like HTTP/1, with its `:authority` as the first `host` line. If the client also sent a `host` field with another value, both lines are there, and a repeat sends both.
 - Requests sent again, from Python or with `owlpellet send`. They have the source `replay`.
 - Each WebSocket message as an entry of its own, with the protocol `websocket`.
-- Bodies up to 10 MiB each. A longer body is cut in the record, and the entry's `note` says so. Response bodies are stored unpacked (gzip, deflate, br and zstd), and the unpacked body is cut at 10 MiB too.
+- Bodies up to 10 MiB each. A longer body is cut in the record, and the entry's `note` says so. Response bodies are stored unpacked (gzip, deflate, br and zstd), and the unpacked body is cut at 10 MiB too. A body that cannot be unpacked is stored as it came, and the `note` says so.
+- A request that the target makes up itself, with HTTP/2 server push, is recorded only if the client accepts such requests. The `note` says so, and the entry has no agent.
 - An entry is written when its exchange ends. A request that is still waiting, or a long stream, is not in the history until it has ended.
-- If the history cannot be written, for example because the disk is full, entries are lost and a line is written to the log (standard error).
+- If the history cannot be written, for example because the disk is full, the proxy refuses new connections with status 502 and the reason, and writes a line to the log (standard error). What is under way waits until there is room again, so nothing is lost. If the proxy is ended before that, it exits with status 1 and the last entries are missing.
 
 ## Several agents
 
@@ -68,8 +69,8 @@ owlpellet never deletes anything, and the history has no limit in size. Use one 
 - A line that HTTP/2 cannot carry, such as a header line without a colon, is not sent over HTTP/2, and the `note` names it.
 - Headers that HTTP/2 forbids (`connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`) are sent when a request goes over HTTP/2, so a test can see what the target does with them.
 - If the target answers before it has taken the whole request or body, the `note` says how many bytes were sent.
-- A request whose body was cut in the record is not sent again, unless `modifications` holds a new `body`. A recorded WebSocket message cannot be repeated.
-- A repeated request (`repeat_request` or `owlpellet send`) that gets no answer within 30 seconds ends with an error that says so. The proxy itself has no such limit.
+- A request whose body is not complete in the record is not sent again, unless `modifications` holds a new `body`. That is so when the body was too long, when the client stopped within it, and when the target could not be reached. A recorded WebSocket message cannot be repeated.
+- A repeated request (`repeat_request` or `owlpellet send`) that gets no answer within 30 seconds ends with an error that says so. The proxy itself has no such limit. If `owlpellet send` is ended while it waits, for example with Ctrl-C, the entry says so. Only `kill -9` leaves no entry.
 - For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` and `Proxy-Authorization` header. Nothing else changes.
 - owlpellet asks for no user name or password. If the address of the proxy has them, as in `http://name:password@127.0.0.1:48080`, they are not passed to the target, and only the name is recorded, see [Several agents](#several-agents). One exception: after a request whose end is not clear, or a head that comes in pieces with long pauses, what follows is passed on and recorded as it is, and its agent can be wrong. To send `Proxy-Authorization` to a target on purpose, use `send_request`.
 - owlpellet has no list of allowed targets. It sends to whatever it is asked to.
@@ -194,7 +195,7 @@ for row in list_requests("host=shop.test method=POST", first=20).rows:
 | `view_request(request_id)` | An exchange with `request`, `request_raw`, `response_raw` and `note` (the raw parts are `bytes`) |
 | `repeat_request(request_id, modifications, *, agent)` | The outcome with `ok`, `request_id`, `error`, `elapsed_ms`, `response_raw` and `note` |
 | `send_request(raw, *, host, port, is_tls, agent, repeats)` | The outcome of sending exactly these bytes |
-| `response_summary(raw)` | Status, headers, length and the first 8192 characters of the body |
+| `response_summary(raw)` | Status, headers, length and the first 8192 characters of the body. A header that is there more than once, such as `Set-Cookie`, has each value on a line of its own |
 | `list_sitemap(parent_id, *, scope_id, depth, page)` | A dictionary with hosts, or with what lies below `parent_id` |
 | `view_sitemap_entry(entry_id)` | A dictionary with the newest requests and the names of the parameters |
 | `scope_rules(action, *, allowlist, denylist, scope_id, scope_name)` | A named filter, all of them, or `None` for a delete |

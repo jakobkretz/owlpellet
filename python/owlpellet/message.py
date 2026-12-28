@@ -21,7 +21,7 @@ from owlpellet.json_body import with_values, without_values
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from owlpellet.backend import RequestInfo
 
@@ -105,12 +105,9 @@ class RequestText:
     def with_headers(self, changes: dict[str, str]) -> RequestText:
         """Each header in ``changes`` once, in its old place if it was there already."""
         left = {name.lower(): (name, value) for name, value in changes.items()}
-        wanted = set(left)
         lines: list[str] = []
-        for line in self.lines:
-            header = _header(line)
-            key = header[0].lower() if header else ""
-            if key not in wanted:
+        for line, key, changed in self._marked(set(left)):
+            if not changed:
                 lines.append(line)
             elif key in left:
                 lines.append(self._line(*left.pop(key)))
@@ -120,16 +117,17 @@ class RequestText:
         return replace(self, lines=tuple(lines), first_end=self.first_end or self.line_end)
 
     def without_headers(self, names: Iterable[str]) -> RequestText:
-        gone = {name.lower() for name in names}
-        kept: list[str] = []
-        dropped = False
+        marked = self._marked({name.lower() for name in names})
+        return replace(self, lines=tuple(line for line, _, dropped in marked if not dropped))
+
+    def _marked(self, names: set[str]) -> Iterator[tuple[str, str, bool]]:
+        """Each line with its name, and whether it belongs to one of the headers ``names``."""
+        theirs = False
         for line in self.lines:
+            key = (_header(line) or ("", ""))[0].lower()
             # A line that starts with a space belongs to the header before it.
-            follows = dropped and line.startswith((" ", "\t"))
-            dropped = follows or (_header(line) or ("", ""))[0].lower() in gone
-            if not dropped:
-                kept.append(line)
-        return replace(self, lines=tuple(kept))
+            theirs = (theirs and line.startswith((" ", "\t"))) or key in names
+            yield line, key, theirs
 
     def _line(self, name: str, value: str) -> str:
         return f"{name}: {value}{self.line_end}"
@@ -417,14 +415,15 @@ def _with_fields(text: str, changes: dict[str, Any], placeholders: re.Pattern[st
 
 
 def _with_cookies(header: str, changes: dict[str, Any]) -> str:
+    changed = {str(name) for name in changes}
     left = {str(name): str(value) for name, value in changes.items() if value is not None}
-    removed = {str(name) for name, value in changes.items() if value is None}
     parts: list[str] = []
     for part in filter(None, (part.strip() for part in header.split(";"))):
         name = part.partition("=")[0].strip()
-        if name in removed:
-            continue
-        parts.append(f"{name}={left.pop(name)}" if name in left else part)
+        if name not in changed:
+            parts.append(part)
+        elif name in left:  # a second cookie of this name would bring the old value back
+            parts.append(f"{name}={left.pop(name)}")
     return "; ".join([*parts, *(f"{name}={value}" for name, value in left.items())])
 
 
@@ -434,7 +433,7 @@ def _with_cookies(header: str, changes: dict[str, Any]) -> str:
 @dataclass(frozen=True)
 class ResponseText:
     status: int
-    headers: dict[str, str]
+    headers: dict[str, str]  # of a name that is there more than once, each value on a line
     body: bytes
 
 
@@ -447,7 +446,12 @@ def parse_response(raw: bytes | None) -> ResponseText | None:
     parts = first.split()
     if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
         return None
-    return ResponseText(int(parts[1]), dict(filter(None, map(_header, lines))), body)
+    headers: dict[str, str] = {}
+    spelled: dict[str, str] = {}
+    for name, value in filter(None, map(_header, lines)):
+        key = spelled.setdefault(name.lower(), name)
+        headers[key] = f"{headers[key]}\n{value}" if key in headers else value
+    return ResponseText(int(parts[1]), headers, body)
 
 
 def response_summary(
@@ -456,7 +460,8 @@ def response_summary(
     """A response to show, from ``.response_raw``: a dictionary with its status, headers,
     length and the beginning of its body.
 
-    ``mask`` takes secrets out of the body.
+    A header that is there more than once, such as Set-Cookie, has each value on a line of its
+    own. ``mask`` takes secrets out of the body.
     """
     response = parse_response(raw)
     if response is None:

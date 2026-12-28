@@ -82,6 +82,11 @@ def test_cookies_in_several_lines_all_stay() -> None:
     )
 
 
+def test_a_cookie_that_is_there_twice_does_not_keep_its_old_value() -> None:
+    raw = b"GET / HTTP/1.1\r\nCookie: sid=1; a=1; sid=9\r\n\r\n"
+    assert _sent(raw, cookies={"sid": "2"}) == raw.replace(b"sid=1; a=1; sid=9", b"sid=2; a=1")
+
+
 def test_an_unfinished_head_can_be_changed() -> None:
     raw = b"GET /p HTTP/1.1\r\nHost: x"
     assert _sent(raw, headers={"A": "b"}) == raw + b"\r\nA: b\r\n"
@@ -276,6 +281,8 @@ def test_a_removed_header_takes_its_folded_lines_along() -> None:
     raw = b"GET / HTTP/1.1\r\nA: 1\r\nAuthorization: x\r\n secret: y\r\n\tz\r\nB: 2\r\n c\r\n\r\n"
     left = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n c\r\n\r\n"
     assert _sent(raw, headers={"Authorization": None}) == left
+    replaced = left.replace(b"\r\nB:", b"\r\nAuthorization: new\r\nB:")
+    assert _sent(raw, headers={"Authorization": "new"}) == replaced
 
 
 def test_removed_framing_and_a_new_body() -> None:
@@ -442,6 +449,13 @@ def test_a_response_is_shown_with_its_real_length() -> None:
     assert (shown["status_code"], shown["headers"]) == (201, {"X-A": "b:c"})
     assert (shown["length"], shown["body_truncated"]) == (2 * 8193, True)
     assert len(shown["body"]) == 8192
+
+
+def test_every_value_of_a_header_is_shown() -> None:
+    raw = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=1\r\nA: b\r\nset-cookie: csrf=2\r\n\r\n"
+    shown = response_summary(raw)
+    assert shown is not None
+    assert shown["headers"] == {"Set-Cookie": "sid=1\ncsrf=2", "A": "b"}
 
 
 def test_a_secret_at_the_cut_of_a_response_is_masked() -> None:

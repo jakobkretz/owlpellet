@@ -49,8 +49,7 @@ func Run(ctx context.Context, options Options) error {
 	p := newProxy(ca, out, at.Port)
 	p.upstream = options.Upstream
 	accept(l, p)
-	out.close(10 * time.Second)
-	return nil
+	return out.close(10 * time.Second)
 }
 
 func accept(l net.Listener, p *proxy) {

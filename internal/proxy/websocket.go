@@ -56,7 +56,7 @@ func (w *webSocket) read(m *messages, isClient bool, p []byte, now time.Time) {
 			if len(m.head) < headLength(m.head) {
 				continue
 			}
-			m.begin(now)
+			m.begin(w.s.begins(now))
 		}
 		n := int(min(m.left, uint64(len(p)))) //nolint:gosec // no more than len(p)
 		if !m.control {

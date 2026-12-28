@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -19,10 +20,11 @@ import (
 )
 
 const (
-	waiting    = 32       // exchanges that wait for each of the two steps
-	batchSize  = 500      // entries stored in one transaction
-	batchBytes = 32 << 20 // from which on no more are added to it
-	busyTries  = 6        // of ten seconds each, while another process writes
+	waiting    = 32          // exchanges that wait for each of the two steps
+	batchSize  = 500         // entries stored in one transaction
+	batchBytes = 32 << 20    // from which on no more are added to it
+	busyTries  = 6           // of ten seconds each, while another process writes
+	troubled   = time.Second // between two tries when the history cannot be written
 )
 
 // The same tables as in python/owlpellet/history_store.py; a test there compares them.
@@ -107,6 +109,7 @@ type recorder struct {
 	finished chan finished
 	rows     chan record
 	stored   chan struct{}
+	trouble  atomic.Pointer[sqlite.Error] // why the history cannot be written now, or nil
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
@@ -206,7 +209,7 @@ func (r *recorder) forget(s *session) {
 }
 
 // close records what is unfinished and waits until everything is stored.
-func (r *recorder) close(limit time.Duration) {
+func (r *recorder) close(limit time.Duration) error {
 	r.mu.Lock()
 	r.stopped = true
 	open := make([]*session, 0, len(r.sessions))
@@ -222,11 +225,12 @@ func (r *recorder) close(limit time.Duration) {
 	}()
 	select {
 	case <-r.stored:
-		if err := r.db.Close(); err != nil {
-			log.Printf("Could not close the history: %v", err)
-		}
+		return r.db.Close()
 	case <-time.After(limit):
-		log.Print("The history could not be written in time")
+		if problem := r.trouble.Load(); problem != nil {
+			return fmt.Errorf("the last entries could not be recorded: %w", problem)
+		}
+		return errors.New("the last entries could not be recorded in time")
 	}
 }
 
@@ -249,18 +253,45 @@ func (r *recorder) write() {
 				break fill
 			}
 		}
-		_, err := store(r.db, batch)
-		if isBusy(err) {
-			log.Printf("Could not record %d requests: %v", len(batch), err)
-		} else if err != nil {
+		if r.insist(batch) != nil {
 			// One bad entry must not cost the others.
 			for i := range batch {
-				if _, err := store(r.db, batch[i:i+1]); err != nil {
+				if err := r.insist(batch[i : i+1]); err != nil {
 					log.Printf("Could not record a request: %v", err)
 				}
 			}
 		}
 	}
+}
+
+// insist stores the batch, however long that takes when the history is the problem. Until
+// then the traffic waits, and new connections are refused with the reason.
+func (r *recorder) insist(batch []record) error {
+	for {
+		_, err := store(r.db, batch)
+		problem := troubleOf(err)
+		if before := r.trouble.Swap(problem); before == nil && problem != nil {
+			log.Printf("The history cannot be written. New connections are refused until it can: %v", problem)
+		} else if before != nil && problem == nil {
+			log.Print("The history can be written again")
+		}
+		if problem == nil {
+			return err
+		}
+		time.Sleep(troubled)
+	}
+}
+
+// troubleOf is err when it is about the history, such as a full disk, and not about an entry.
+func troubleOf(err error) *sqlite.Error {
+	var problem *sqlite.Error
+	if errors.As(err, &problem) {
+		switch problem.Code() & 0xff {
+		case sqlite3.SQLITE_TOOBIG, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_MISMATCH:
+			return nil
+		}
+	}
+	return problem
 }
 
 // weight is about the size of an entry in memory.
@@ -335,13 +366,16 @@ func (e finished) safeRow() (row []any) {
 func (e finished) row() []any {
 	notes := e.notes
 	if e.request.cut {
-		notes = append(notes, cutNote("request body"))
+		notes = append(notes, cutNote(bodyLimit))
 	}
 	path, query, _ := strings.Cut(e.path, "?")
 	path = text(path)
 	var status, answered, roundtrip, length, answer any
 	if !e.answerStart.IsZero() {
-		body, whole := unpacked(e.answer.data, e.encoding)
+		body, whole, open := unpacked(e.answer.data, e.encoding)
+		if !open {
+			notes = append(notes, fmt.Sprintf("the body of the answer could not be unpacked, its content-encoding is %.80q", e.encoding))
+		}
 		if e.answer.cut || !whole {
 			notes = append(notes, "only the beginning of the response body was recorded")
 		}

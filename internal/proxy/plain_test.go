@@ -71,7 +71,10 @@ func TestClientsThatStopSendingGetTheirAnswer(t *testing.T) {
 
 // A request must never reach the host of an earlier one, or its cookies would, too.
 func TestRequestsAfterOddOnesReachTheirOwnHost(t *testing.T) {
-	for _, odd := range []string{"Upgrade: h2c\r\n\r\n", "Transfer-Encoding: x\r\n\r\n", "Content-Length: 0\r\nContent-Length: 0\r\n\r\n"} {
+	for _, odd := range []string{
+		"Upgrade: h2c\r\n\r\n", "Transfer-Encoding: x\r\n\r\n", "Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
+		"Content-Length : 0\r\n\r\n", "X: a\r\n Content-Length: 0\r\n\r\n",
+	} {
 		a := raw(t, func(c *net.TCPConn) {
 			for r := bufio.NewReader(c); ; {
 				line, err := r.ReadString('\n')

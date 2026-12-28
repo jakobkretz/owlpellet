@@ -29,8 +29,11 @@ class ProxyError(Exception):
     """The proxy refused a call or failed at it, for example over a bad filter."""
 
 
-# From the proxy, see cutNote in internal/proxy/session.go.
-_CUT_BODY = "bytes of the request body were recorded"
+# From the proxy, see cutNote and clientStopped in internal/proxy/session.go.
+_INCOMPLETE = (
+    "bytes of the request body were recorded",
+    "the client stopped sending within the request",
+)
 
 
 @dataclass(frozen=True)
@@ -111,7 +114,7 @@ class Exchange:
         """The reason why this entry cannot be sent again as a request."""
         if self.request.method == "WEBSOCKET":
             return "This is a WebSocket message. Only the request that opened it can be repeated"
-        if not new_body and _CUT_BODY in (self.note or ""):
+        if not new_body and any(said in (self.note or "") for said in _INCOMPLETE):
             return "The recorded request body is not complete. Give a new body, or send it yourself"
         return None
 

@@ -52,6 +52,10 @@ func (p *proxy) secure(target *net.TCPConn, address string, hello *tls.ClientHel
 
 // interrupted says that a handshake failed for a reason that may be gone the next time.
 func interrupted(problem error) bool {
+	var said *net.OpError
+	if errors.As(problem, &said) && said.Op == "remote error" { // an alert of the target
+		return !strings.Contains(problem.Error(), "handshake failure") && !strings.Contains(problem.Error(), "protocol version")
+	}
 	for _, passing := range []error{io.EOF, io.ErrUnexpectedEOF, os.ErrDeadlineExceeded, syscall.ECONNRESET, syscall.EPIPE} {
 		if errors.Is(problem, passing) {
 			return true

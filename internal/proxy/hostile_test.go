@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 
@@ -87,6 +89,54 @@ func TestAPromiseCannotChangeARequest(t *testing.T) {
 		frame(framePush, flagEndHeaders, 1, forged)+frame(frameHeaders, flagEndHeaders|flagEndStream, 1, fields(":status", "200")))
 	if len(found) != 1 || found[0].path != "/real" || bytes.Contains(found[0].head, []byte("forged")) || found[0].requestDone {
 		t.Errorf("%+v", found)
+	}
+}
+
+func promise(stream uint32, pairs ...string) string {
+	return frame(framePush, flagEndHeaders, 1, append(binary.BigEndian.AppendUint32(nil, stream), fields(pairs...)...))
+}
+
+func TestARequestThatTheTargetMakesUpIsNamed(t *testing.T) {
+	reader := func(s *session) observer { s.agent = "recon"; return newHTTP2(s) }
+	const settings = preface + "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00"
+	asked := frame(frameHeaders, flagEndHeaders|flagEndStream, 1, fields(":method", "GET", ":path", "/real"))
+	answer := promise(2, ":method", "DELETE", ":path", "/made-up") + frame(frameHeaders, flagEndHeaders|flagEndStream, 1, fields(":status", "200"))
+	for allowed, wanted := range map[string]int{"\x00": 1, "\x01": 2} {
+		found := recorded(t, func(s *session) observer {
+			h := reader(s).(*http2)
+			h.client.skip = len(preface)
+			return h
+		}, settings+allowed+asked, answer)
+		if len(found) != wanted || found[0].path != "/real" || found[0].from.agent != "recon" || len(found[0].notes) > 0 {
+			t.Errorf("push %q: %+v", allowed, found)
+		}
+		if wanted == 2 && (found[1].path != "/made-up" || found[1].from.agent != "" || !strings.Contains(found[1].notes[0], "the target made up")) {
+			t.Errorf("%+v %q", found[1], found[1].notes)
+		}
+	}
+}
+
+func TestPromisesDoNotFillTheHistory(t *testing.T) {
+	answer := ""
+	for i := range 90 { // a long header is sent once, and then stands for itself in one byte
+		answer += promise(uint32(2*i+2), ":path", "/", "x", strings.Repeat("x", headLimit/20)) + frame(frameHeaders, flagEndHeaders|flagEndStream, uint32(2*i+2), fields(":status", "200"))
+	}
+	found := recorded(t, http2Reader, frame(frameHeaders, flagEndHeaders, 1, fields(":method", "GET", ":path", "/")), answer)
+	if len(found) != 21 || !strings.Contains(strings.Join(found[19].notes, " "), "were not recorded") {
+		t.Errorf("%d entries, the last promise with %q", len(found), found[len(found)-2].notes)
+	}
+}
+
+func TestALineThatGoesOnIsNoHeaderOfItsOwn(t *testing.T) {
+	for _, head := range []string{"X: a\r\n Content-Length: 2", "X: a\r\n\tTransfer-Encoding: chunked", "Content-Length : 2", "Content-Length\t: 2"} {
+		found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n"+head+"\r\n\r\n2\r\nand what clients see, too")
+		if len(found) != 1 || !strings.HasSuffix(string(found[0].answer.data), "too") || len(found[0].notes) > 0 {
+			t.Errorf("%q: %+v", head, found)
+		}
+	}
+	head := []byte("GET / HTTP/1.1\r\nA: 1\r\n  2 \r\n\tB: 3\r\nB : 4\r\na:5\r\n\r\n")
+	if a, b := values(head, "a"), values(head, "b"); !slices.Equal(a, []string{"1 2 B: 3", "5"}) || !slices.Equal(b, []string{"4"}) {
+		t.Errorf("%q %q", a, b)
 	}
 }
 
