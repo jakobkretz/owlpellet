@@ -89,13 +89,28 @@ func (s *session) begins(now time.Time) time.Time {
 	return now
 }
 
-// state says whether every request has its answer, and otherwise whether the client may have seen
-// all of it.
-func (s *session) state() (idle, unclear, switched bool) {
+// state says whether every request has its answer, and whether the last one has at least the head
+// of it.
+func (s *session) state() (idle, headed, switched bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	h, ok := s.reader.(*http1)
-	return s.over || ok && len(h.waiting) == 0 && h.sending == nil, ok && h.unclear(), s.switched
+	if h, ok := s.reader.(*http1); ok {
+		last := len(h.waiting) - 1
+		idle = last < 0 && h.sending == nil
+		headed = last < 0 || h.waiting[last] == h.answering && h.answerHead
+	}
+	return s.over || idle, headed, s.switched
+}
+
+// clientGoesOn is called when the client asks for another target. It reports whether the client
+// has seen the end of the last answer, though none was seen here.
+func (s *session) clientGoesOn() (seen bool) {
+	s.guarded(func(now time.Time) {
+		if h, ok := s.reader.(*http1); ok {
+			seen = h.clientGoesOn(now)
+		}
+	})
+	return seen
 }
 
 func (s *session) hasAnswered() bool {
@@ -226,6 +241,11 @@ type http1 struct {
 	answerHead bool
 	answerBody framing
 
+	// The head of an answer before the real one. After "100 Continue" every client waits for the
+	// real one, but Python does not after others, such as 103.
+	interim   []byte
+	interimAt time.Time
+
 	answers int // complete ones
 
 	early []byte // what the target sent before the client said anything
@@ -300,14 +320,19 @@ func (h *http1) fromClient(p []byte, now time.Time) {
 
 // clientGoesOn ends an answer without a clear end: a client that sends its next request has seen
 // one. Otherwise, a target could have all later answers taken for a part of this one.
-func (h *http1) clientGoesOn(now time.Time) {
+func (h *http1) clientGoesOn(now time.Time) bool {
 	if !h.unclear() {
-		return
+		return false
 	}
-	e := h.answering
+	if len(h.waiting) == 0 {
+		return true
+	}
+	e := h.waiting[0]
+	h.answering = e
 	h.cut(e)
 	e.notes = append(e.notes, noteGoesOn)
 	h.answerEnded(now)
+	return true
 }
 
 // unclear says that the client may have seen the end of the last answer, when none was seen here.
@@ -315,18 +340,23 @@ func (h *http1) unclear() bool {
 	switch {
 	case len(h.waiting) == 0: // there is an answer, but nobody knows where the request ends
 		return h.sending != nil && h.requestBody.kind == untilClose
-	case len(h.waiting) > 1 || h.waiting[0] != h.answering:
+	case len(h.waiting) > 1:
 		return false
-	case h.answerHead:
-		return !h.answerBody.clear
+	case h.answering != nil && h.answerHead:
+		return !h.answerBody.clear && asksHTTP(h.answering.head)
 	}
-	return endsEarly(h.partHead)
+	return h.interim != nil || h.answering != nil && hasLoneCR(h.partHead)
 }
 
 // cut takes what there is of an answer that does not come to its end.
 func (h *http1) cut(e *exchange) {
-	if !h.answerHead && len(h.partHead) > 0 {
-		e.answerHead, e.status = h.partHead, statusOf(h.partHead)
+	if !h.answerHead {
+		e.answerHead = h.partHead
+		if h.interim != nil {
+			e.answerHead, e.answerStart = h.interim, h.interimAt
+			e.answer.add(h.partHead)
+		}
+		e.status = statusOf(e.answerHead)
 	}
 	e.answer.add(h.answerBody.line)
 	e.trailer = h.answerBody.trailer
@@ -396,6 +426,9 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 			}
 			end = len(h.partHead)
 			e.notes = append(e.notes, "the head of the answer did not end")
+			e.status, e.answerHead, h.partHead = statusOf(h.partHead), h.partHead, nil
+			h.answerHead, h.answerBody = true, framing{kind: untilClose}
+			return
 		}
 		p = p[end-before:]
 		head := h.partHead[:end:end]
@@ -403,6 +436,9 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 		status := statusOf(head)
 		if status >= 100 && status < 200 && status != 101 && len(h.waiting) > 0 {
 			e.expects = e.expects && status != 100
+			if status != 100 {
+				h.interim, h.interimAt = head, e.answerStart
+			}
 			// The real answer still comes. Without one, the request got no answer.
 			e.answerStart, h.answering = time.Time{}, nil
 			continue
@@ -426,7 +462,7 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 
 func (h *http1) answerEnded(now time.Time) {
 	e := h.answering
-	h.answering = nil
+	h.answering, h.interim = nil, nil
 	h.answers++
 	e.answerDone, e.answerEnd = true, now
 	e.trailer = h.answerBody.trailer
@@ -497,9 +533,9 @@ func (h *http1) closed(targetEnded bool, reason string, now time.Time) {
 	if h.answering != nil && len(unfinished) == 0 {
 		unfinished = []*exchange{h.answering}
 	}
-	for _, e := range unfinished {
+	for i, e := range unfinished {
 		complete := e == h.answering && h.answerHead && h.answerBody.kind == untilClose && targetEnded
-		if e == h.answering {
+		if e == h.answering || i == 0 && h.interim != nil {
 			e.answerEnd = now
 			h.cut(e)
 		}
@@ -526,6 +562,12 @@ func requestLine(head []byte) (method, path string) {
 		path = path[:i]
 	}
 	return method, path
+}
+
+// asksHTTP tells a request from what the client of another protocol sends.
+func asksHTTP(head []byte) bool {
+	line, _, _ := bytes.Cut(head, []byte("\n"))
+	return bytes.Contains(line, []byte(" HTTP/"))
 }
 
 func startsLikeHTTP(head []byte) bool {

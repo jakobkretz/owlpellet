@@ -204,15 +204,22 @@ func TestALengthThatNotAllClientsSeeHidesNothing(t *testing.T) {
 func TestAClientThatGoesOnHasSeenTheEnd(t *testing.T) {
 	const length, chunks = "Content-Length", "Transfer-Encoding: chunked\r\n\r\n"
 	for answer, noted := range map[string]bool{
-		"200 OK\r\n" + length + " : 99999\r\n" + length + ": 5\r\n\r\nfirst":       true,
-		"200 OK\r\nTransfer-Encoding : chunked\r\n" + length + ": 5\r\n\r\nfirst":  true,
-		"200 OK\r\n" + length + ": 5\r\n Transfer-Encoding: chunked\r\n\r\nfirst":  true,
-		"200 OK\r\nTransfer-Encoding : chunked\r\n\r\n5;a\r\nfirst\r\n0\r\n\r\n":   true,
-		"200 OK\r\nTransfer-Encoding: identity\r\n" + length + ": 5\r\n\r\nfirst":  true,
-		"200 OK\r\nTransfer-Encoding: x, chunked\r\n\r\n5;a\r\nfirst\r\n0\r\n\r\n": true,
-		"200 OK\r\n" + length + ": 99999\r\n" + length + ": 5\r\n\r\nfirst":        true,
-		"200 OK\r\n" + length + ": 5 5\r\n\r\nfirst":                               true,
-		"200 OK\r\n\r\nfirst": true,
+		"200 OK\r\n" + length + " : 99999\r\n" + length + ": 5\r\n\r\nfirst":        true,
+		"200 OK\r\nTransfer-Encoding : chunked\r\n" + length + ": 5\r\n\r\nfirst":   true,
+		"200 OK\r\n" + length + ": 5\r\n Transfer-Encoding: chunked\r\n\r\nfirst":   true,
+		"200 OK\r\nTransfer-Encoding : chunked\r\n\r\n5;a\r\nfirst\r\n0\r\n\r\n":    true,
+		"200 OK\r\nTransfer-Encoding: identity\r\n" + length + ": 5\r\n\r\nfirst":   false,
+		"200 OK\r\nTransfer-Encoding: x\r\n" + length + ": 99999\r\n\r\nfirst":      true,
+		"200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nfirst\r\n0\r\n\r\n": false,
+		"HTTP/1.0 200 OK\r\n" + chunks + "5;a\r\nfirst\r\n0\r\n\r\n":                true,
+		"200 OK\r\nTransfer-Encoding: x, chunked\r\n\r\n5;a\r\nfirst\r\n0\r\n\r\n":  true,
+		"200 OK\r\n" + length + ": 99999\r\n" + length + ": 5\r\n\r\nfirst":         true,
+		"200 OK\r\n" + length + ": 5 5\r\n\r\nfirst":                                true,
+		"200 OK\r\nX: a\r" + length + ": 5\r\n" + length + ": 99999\r\n\r\nfirst":   true,
+		"200 OK\r\n" + length + ": 99999\r\nX: a\r" + chunks + "5\r\nfirst":         true,
+		"200 OK\r\n " + length + ": 5\r\n" + length + ": 99999\r\n\r\nfirst":        true,
+		"HTTP/1.1\x1c204 200 OK\r\n" + length + ": 99999\r\n\r\n":                   true,
+		"abcdHTTP/1.1 200 OK\r\n" + length + ": 5\r\n\r\nfirst":                     true,
 		"200 OK\r\n" + length + ": 5\r\n\rX: y\r\nfirst\r\n\r\n":                    true,
 		"200 OK\r\n" + length + ": 5\r\n\rX: y\r\nfirst":                            true,
 		"205 Reset Content\r\n" + length + ": 99999\r\n\r\n":                        true,
@@ -225,17 +232,19 @@ func TestAClientThatGoesOnHasSeenTheEnd(t *testing.T) {
 		"200 OK\r\n" + chunks + "5\r\nfirst\r\n0\r\n\r\n":                           false,
 		"204 No Content\r\n" + length + ": 99999\r\n\r\n":                           false,
 	} {
-		answer = "HTTP/1.1 " + answer
+		if !strings.Contains(answer, "HTTP/1") {
+			answer = "HTTP/1.1 " + answer
+		}
 		found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", answer, "GET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 201 Made\r\nContent-Length: 5\r\n\r\nsecnd")
 		if len(found) != 2 || found[0].path != "/1" || found[1].path != "/2" {
 			t.Errorf("%q: %+v", answer, found)
 			continue
 		}
 		first, second := found[0], found[1]
-		if first.status/100 != 2 || first.status == 201 || first.answerEnd.IsZero() || strings.Contains(string(first.answerHead)+string(first.answer.data), "secnd") {
+		if first.status == 201 || first.answerEnd.IsZero() || strings.Contains(string(first.answerHead)+string(first.answer.data), "secnd") {
 			t.Errorf("%q: %d %q %q", answer, first.status, first.answerHead, first.answer.data)
 		}
-		if raw := string(first.answerHead) + string(first.answer.data); noted && !strings.Contains(answer, "\nTransfer-Encoding: chunked\r\n") && raw != answer {
+		if raw := string(first.answerHead) + string(first.answer.data); noted && !strings.Contains(answer, "1.1 200 OK\r\nTransfer-Encoding: chunked\r\n") && raw != answer {
 			t.Errorf("%q: recorded as %q", answer, raw)
 		}
 		if said := strings.Contains(strings.Join(first.notes, "; "), noteGoesOn); said != noted {
@@ -253,10 +262,18 @@ func TestARequestThatComesEarlyCutsNoAnswer(t *testing.T) {
 		{"Content-Length: 10\r\n\r\nfirst", "after"},
 		{"Transfer-Encoding: Chunked\r\n\r\n5\r\nfirst\r\n5\r\n", "after\r\n0\r\n\r\n"},
 		{"Content-Length: 10\r\nX: ", "y\r\n\r\nfirstafter"},
+		{"Content-Length: 10\r\nX: y\r", "\n\r\nfirstafter"},
+		{"Content-Length: 10\r\nContent-Length: 10\r\n\r\nfirst", "after"},
 	} {
 		found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n"+parts[0], "GET /2 HTTP/1.1\r\n\r\n", parts[1]+"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nsecnd")
 		if len(found) != 2 || string(found[0].answer.data) != "firstafter" || string(found[1].answer.data) != "secnd" || len(found[0].notes)+len(found[1].notes) > 0 {
 			t.Errorf("%q: %+v", parts, found)
+		}
+	}
+	for _, version := range []string{"1.0", "1.1"} { // an answer without a length ends with the connection
+		found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", "HTTP/"+version+" 200 OK\r\nA: b\r\n\r\nfirst", "GET /2 HTTP/1.1\r\n\r\n", "after")
+		if len(found) != 2 || string(found[0].answer.data) != "firstafter" || len(found[0].notes) > 0 || found[1].status != 0 {
+			t.Errorf("%s: %+v", version, found)
 		}
 	}
 	// With several requests on their way, one more says nothing.
@@ -269,6 +286,7 @@ func TestARequestThatComesEarlyCutsNoAnswer(t *testing.T) {
 func TestWhatIsNoSizeOfAChunkIsContent(t *testing.T) {
 	for _, answer := range []string{
 		"Transfer-Encoding : chunked\r\n\r\n482913", "Transfer-Encoding: chunked\r\n\r\nno size\nat all",
+		"Transfer-Encoding: gzip, chunked\r\n\r\n5;what Python sees\r\nfirst\r\n0\r\n\r\n",
 		"Transfer-Encoding: chunked\r\n\r\nno line at all", "Transfer-Encoding: chunked\r\n\r\n" + strings.Repeat("a", headLimit+1),
 	} {
 		_, body, _ := strings.Cut(answer, "\r\n\r\n")
@@ -288,6 +306,52 @@ func TestWhatIsNoSizeOfAChunkIsContent(t *testing.T) {
 }
 
 // curl and Python show it as a part of the answer before: they do not read this length.
+func TestAnInterimAnswerIsTheWholeOneIfTheClientGoesOn(t *testing.T) {
+	const early, ok = "HTTP/1.1 103 Early Hints\r\nX: s3cr3t\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n"
+	one, two, three := "GET /1 HTTP/1.1\r\n\r\n", "GET /2 HTTP/1.1\r\n\r\n", "GET /3 HTTP/1.1\r\n\r\n"
+	for i, turns := range [][]string{
+		{one, early, two, ok + "2", three, ok + "3"},
+		{one, early + "HTTP/1.1 2", two, "00 OK\r\n\r\n", three, ok + "3"}, // a target that is ahead of the client
+	} {
+		found := recorded(t, nil, turns...)
+		if len(found) != 3 || found[0].status != 103 || string(found[0].answerHead) != early || found[0].answerStart.IsZero() || !slices.Contains(found[0].notes, noteGoesOn) {
+			t.Errorf("%d: %+v", i, found)
+			continue
+		}
+		if whole := string(found[0].answer.data) + string(found[1].answerHead) + string(found[1].answer.data); whole != strings.TrimPrefix(turns[1]+turns[3], early) {
+			t.Errorf("%d: %q", i, whole)
+		}
+		if found[2].path != "/3" || string(found[2].answer.data) != "3" || len(found[2].notes) > 0 {
+			t.Errorf("%d: %+v", i, found[2])
+		}
+	}
+	for _, more := range []string{"", "HTTP/1.1 2"} {
+		found := recorded(t, nil, one, early+more)
+		if len(found) != 1 || found[0].status != 103 || string(found[0].answerHead) != early || string(found[0].answer.data) != more || !slices.Contains(found[0].notes, noteTargetLeft) {
+			t.Errorf("%q: %+v", more, found)
+		}
+	}
+	// Every client waits after a 100. And after the real answer, a 103 before it says nothing more.
+	for i, turns := range [][]string{
+		{one, "HTTP/1.1 100 Continue\r\n\r\n", two, ok + "1" + ok + "2"},
+		{one, early + ok + "1", two, "", three, ok + "2" + ok + "3"},
+		{one + two, early, three, ok + "1" + ok + "2" + ok + "3"},
+	} {
+		for n, e := range recorded(t, nil, turns...) {
+			if string(e.answer.data) != fmt.Sprint(n+1) || e.path != fmt.Sprintf("/%d", n+1) || len(e.notes) > 0 {
+				t.Errorf("%d: %+v", i, e)
+			}
+		}
+	}
+}
+
+func TestAnotherProtocolIsNotSplit(t *testing.T) {
+	found := recorded(t, nil, "EHLO a\r\nDATA\r\nSubject: x\r\n\r\n", "250 ok\r\n", "QUIT\r\n", "221 bye\r\n")
+	if len(found) == 0 || string(found[0].answer.data) != "250 ok\r\n221 bye\r\n" || slices.Contains(found[0].notes, noteGoesOn) {
+		t.Errorf("%+v", found)
+	}
+}
+
 func TestAnInterimAnswerWithoutARequestIsRecorded(t *testing.T) {
 	const interim = "HTTP/1.1 103 Early Hints\r\nX: s3cr3t\r\n\r\n"
 	found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nfirst"+interim)

@@ -385,10 +385,13 @@ func (t *plainTarget) end(targetEnded bool, reason string) bool {
 func (t *plainTarget) close(reason string) { t.end(false, reason) }
 
 // leave ends the connection to a target after its last answer, so that nothing else is
-// written to the client at the same time.
+// written to the client at the same time. When the client has seen the end of that answer, it
+// takes everything that still comes for the answer of the next target.
 func (p *proxy) leave(to *plainTarget) *plainTarget { //nolint:unparam // the caller has none left
 	if to != nil {
-		to.settle()
+		if !to.s.clientGoesOn() {
+			to.settle(false)
+		}
 		to.close(noteClientLeft)
 		<-to.gone
 	}
@@ -396,23 +399,19 @@ func (p *proxy) leave(to *plainTarget) *plainTarget { //nolint:unparam // the ca
 }
 
 // settle waits until every request has its answer, or the connection is no longer HTTP/1.
-// A target that says nothing for long is treated like the second. When the client may have seen
-// the end of the answer, a second is long.
-func (t *plainTarget) settle() (switched bool) {
+// A target that says nothing for long is treated like the second. If the head is enough, it does
+// not wait for the rest of the last answer.
+func (t *plainTarget) settle(headIsEnough bool) (switched bool) {
 	for {
-		idle, unclear, switched := t.s.state()
-		if idle || switched {
+		idle, headed, switched := t.s.state()
+		if idle || switched || headIsEnough && headed {
 			return switched
-		}
-		patience := t.conn.linger
-		if unclear {
-			patience = min(patience, time.Second)
 		}
 		select {
 		case <-t.s.answered:
 		case <-t.gone:
 			return false
-		case <-time.After(patience):
+		case <-time.After(t.conn.linger):
 			return true
 		}
 	}
@@ -447,7 +446,7 @@ func (p *proxy) passBody(client peeked, to *plainTarget, head []byte, whole bool
 			return false
 		}
 	}
-	if len(values(head, "upgrade")) > 0 && to.settle() {
+	if len(values(head, "upgrade")) > 0 && to.settle(true) { // the head says whether the protocol changes
 		return p.passRest(client, to)
 	}
 	return true

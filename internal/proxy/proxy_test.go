@@ -410,7 +410,7 @@ func TestUnfinishedAndOddAnswersAreRecorded(t *testing.T) {
 		{"GET / HTTP/1.1\r\n\r\n", "SSH-2.0-x\r\n", "the answer is not HTTP", "SSH-2.0-x\r\n"},
 		{"GET / HTTP/1.1\r\nno end", "HTTP/1.1 408 Too slow\r\nContent-Length: 0\r\n\r\n", noteTargetLeft + "; " + noteIncomplete, ""},
 		{"GET / HTTP/1.1\r\n\r\n", "", noteTargetLeft, ""},
-		{"GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 103 Early Hints\r\n\r\n", noteTargetLeft, ""},
+		{"GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 100 Continue\r\n\r\n", noteTargetLeft, ""},
 	}
 	for _, c := range cases {
 		r := start(t)
@@ -426,7 +426,7 @@ func TestUnfinishedAndOddAnswersAreRecorded(t *testing.T) {
 		if e.note != c.wantNote || !bytes.HasSuffix(e.answer, []byte(c.wantBody)) || string(e.request) != c.request {
 			t.Errorf("%q: %+v %q", c.answer, e.note, e.answer)
 		}
-		if final := c.answer != "" && !strings.HasPrefix(c.answer, "HTTP/1.1 103"); final != (e.status >= 0) {
+		if final := c.answer != "" && !strings.HasPrefix(c.answer, "HTTP/1.1 100"); final != (e.status >= 0) {
 			t.Errorf("%q: status %d", c.answer, e.status)
 		}
 	}

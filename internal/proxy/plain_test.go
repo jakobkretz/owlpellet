@@ -105,20 +105,59 @@ func TestRequestsAfterOddOnesReachTheirOwnHost(t *testing.T) {
 }
 
 // curl takes the last length and goes on. Nothing else comes from the target.
-func TestAnAnswerWithoutAClearEndDoesNotHoldUpOtherTargets(t *testing.T) {
-	const answer = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Length: 1\r\n\r\na"
+// The client has seen the end of such an answer, so what the first target still sends would be the
+// answer of the second one for it.
+func TestNoTargetAnswersForTheNext(t *testing.T) {
+	const twice = "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nContent-Length: 1\r\n\r\na"
+	for _, test := range []struct{ asks, answer string }{
+		{"", twice}, {"Upgrade: h2c\r\n", twice}, {"", "HTTP/1.1 103 Early Hints\r\n\r\n"},
+		{"", "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nX: y\rContent-Length: 1\r\n\r\na"},
+	} {
+		next := make(chan struct{})
+		a := raw(t, func(c *net.TCPConn) {
+			_, _ = c.Read(make([]byte, 100))
+			fmt.Fprint(c, test.answer)
+			<-next
+			for range 20 {
+				fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+		b := raw(t, func(c *net.TCPConn) {
+			_, _ = c.Read(make([]byte, 100))
+			time.Sleep(100 * time.Millisecond)
+			fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb")
+		})
+		r := start(t)
+		c := r.dial()
+		fmt.Fprintf(c, "GET http://%s/1 HTTP/1.1\r\nHost: x\r\n%s\r\n", a, test.asks)
+		read(t, c, len(test.answer))
+		fmt.Fprintf(c, "GET http://%s/2 HTTP/1.1\r\nHost: x\r\n\r\n", b)
+		time.Sleep(20 * time.Millisecond)
+		close(next)
+		if got := bodies(t, c, 1); got != "b" {
+			t.Errorf("%q: %s", test, got)
+		}
+		c.Close()
+		if found := r.entries(2); !strings.Contains(found[0].note, noteGoesOn) || found[1].path != "/2" {
+			t.Errorf("%q: %q, %s", test, found[0].note, found[1].path)
+		}
+	}
+}
+
+func TestTheNextTargetDoesNotCutAnAnswerWithoutALength(t *testing.T) {
 	a := raw(t, func(c *net.TCPConn) {
 		_, _ = c.Read(make([]byte, 100))
-		fmt.Fprint(c, answer)
-		_, _ = io.Copy(io.Discard, c)
+		fmt.Fprint(c, "HTTP/1.0 200 OK\r\n\r\none ")
+		time.Sleep(100 * time.Millisecond)
+		fmt.Fprint(c, "two")
 	})
-	b := answering(t, "b")
 	c := start(t).dial()
 	fmt.Fprintf(c, "GET http://%s/1 HTTP/1.1\r\nHost: x\r\n\r\n", a)
-	read(t, c, len(answer))
-	fmt.Fprintf(c, "GET http://%s/2 HTTP/1.1\r\nHost: x\r\n\r\n", b)
-	if got := bodies(t, c, 1); got != "b/2" {
-		t.Error(got)
+	read(t, c, len("HTTP/1.0 200 OK\r\n\r\none "))
+	fmt.Fprintf(c, "GET http://%s/2 HTTP/1.1\r\nHost: x\r\n\r\n", answering(t, "b"))
+	if rest, _ := io.ReadAll(c); string(rest) != "two" {
+		t.Errorf("%q", rest)
 	}
 }
 

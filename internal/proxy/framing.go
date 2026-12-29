@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,8 @@ type framing struct {
 	done bool
 	// clear says that no two programs should disagree about where the message ends.
 	clear bool
+	// unseen says that some clients take the chunks for a part of the content.
+	unseen bool
 
 	line    []byte // an unfinished line between chunks
 	state   chunkState
@@ -121,9 +124,9 @@ func (f *framing) endOfLine(line []byte) bool {
 			f.trailer = append(f.trailer, line...)
 		}
 	case chunkSize:
-		size, _, _ := strings.Cut(text, ";")
+		size, extension, _ := strings.Cut(text, ";")
 		n, err := strconv.ParseInt(strings.TrimSpace(size), 16, strconv.IntSize)
-		if err != nil || n < 0 {
+		if err != nil || n < 0 || f.unseen && extension != "" {
 			return false
 		}
 		f.left, f.state = int(n), chunkData
@@ -199,10 +202,27 @@ func isOdd(head []byte, names ...string) bool {
 	return false
 }
 
-// endsEarly says that a line of the head starts with a CR. For curl, the head ends there.
-func endsEarly(head []byte) bool {
-	i := bytes.Index(head, []byte("\n\r"))
-	return i >= 0 && i+2 < len(head) && head[i+2] != '\n'
+var statusLine = regexp.MustCompile(`^HTTP/1\.[01] [1-9][0-9][0-9][ \r\n]`)
+
+// isPlain says that all programs find the same status and the same headers in the head of an
+// answer. Python, for example, takes more than a space for the end of the version.
+func isPlain(head []byte) bool {
+	return statusLine.Match(head) && !hasLoneCR(head) && !bytes.Contains(head, []byte("\n ")) && !bytes.Contains(head, []byte("\n\t"))
+}
+
+// hasLoneCR finds a CR without an LF. For Python a line ends there, and for curl the whole head
+// does if the CR starts a line.
+func hasLoneCR(head []byte) bool {
+	for {
+		i := bytes.IndexByte(head, '\r')
+		if i < 0 || i == len(head)-1 {
+			return false // the LF may still come
+		}
+		if head[i+1] != '\n' {
+			return true
+		}
+		head = head[i+2:]
+	}
 }
 
 func hasToken(values []string, token string) bool {
@@ -250,15 +270,19 @@ func requestFraming(head []byte) framing {
 func responseFraming(head []byte, status int, method string) framing {
 	encodings, lengths := values(head, "transfer-encoding"), values(head, "content-length")
 	n, ok := lengthOf(lengths)
-	other := func(encoding string) bool { return !strings.EqualFold(encoding, "chunked") }
-	even := status != 205 && !endsEarly(head) // after a 205, curl and browsers read no body
+	differ := func(values []string, value string) bool {
+		return slices.ContainsFunc(values, func(other string) bool { return !strings.EqualFold(other, value) })
+	}
+	plain := isPlain(head) && status != 205 && !isOdd(head, aboutLength...) // after a 205, curl and browsers read no body
 	switch {
 	case method == "HEAD" || status == 204 || status == 304 || status < 200:
 		return framing{kind: noBody, done: true}
-	case len(encodings) == 0 && ok:
-		return framing{kind: fixedLength, left: n, done: n == 0, clear: even && len(lengths) == 1 && !isOdd(head, aboutLength...)}
-	case len(encodings) > 0 && !slices.ContainsFunc(encodings, other) && !isOdd(head, "transfer-encoding"):
-		return framing{kind: chunked, clear: even && len(lengths) == 0}
+	case isChunked(encodings) && !isOdd(head, "transfer-encoding"):
+		// Python sees no chunks if there is another coding, and Chrome sees none in HTTP/1.0.
+		unseen := differ(encodings, "chunked") || !bytes.HasPrefix(head, []byte("HTTP/1.1 "))
+		return framing{kind: chunked, clear: plain && !unseen && len(lengths) == 0, unseen: unseen}
+	case ok && !hasToken(encodings, "chunked"):
+		return framing{kind: fixedLength, left: n, done: n == 0, clear: plain && len(encodings) == 0 && !differ(lengths, lengths[0])}
 	}
-	return framing{kind: untilClose} // with the chunks that not every client sees, as they came
+	return framing{kind: untilClose, clear: plain && len(encodings)+len(lengths) == 0} // as it came, also with chunks
 }
