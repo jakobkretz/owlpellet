@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"bytes"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -29,6 +31,8 @@ type framing struct {
 	done bool
 	// clear says that no two programs should disagree about where the message ends.
 	clear bool
+	// unseen says that some clients take the chunks for a part of the content.
+	unseen bool
 
 	line    []byte // an unfinished line between chunks
 	state   chunkState
@@ -66,7 +70,7 @@ func (f *framing) take(p []byte, content func([]byte)) int {
 	}
 	used := 0
 	for used < len(p) && !f.done {
-		if f.kind == untilClose { // a broken chunk size: nobody knows where this ends
+		if f.kind == untilClose {
 			content(p[used:])
 			return len(p)
 		}
@@ -84,41 +88,60 @@ func (f *framing) take(p []byte, content func([]byte)) int {
 			f.line = append(f.line, p[used:]...)
 			used = len(p)
 			if len(f.line) > headLimit {
-				f.kind, f.line = untilClose, nil
+				f.giveUp(f.line, content)
 			}
 			break
 		}
 		line := append(f.line, p[used:used+end+1]...)
 		used += end + 1
 		f.line = nil
-		f.endOfLine(line)
+		extended := f.state == chunkSize && bytes.IndexByte(line, ';') >= 0
+		if !f.endOfLine(line) {
+			f.giveUp(line, content)
+		} else if extended && f.unseen {
+			f.clear = false // for these clients, the answer goes on until the connection closes
+			content(line)
+		}
 	}
 	return used
 }
 
-func (f *framing) endOfLine(line []byte) {
+// giveUp is for chunks that cannot be read. Nobody knows where they end, and the line may be
+// content.
+func (f *framing) giveUp(line []byte, content func([]byte)) {
+	content(line)
+	f.kind, f.clear, f.line = untilClose, false, nil
+}
+
+// endOfLine reports whether the line can stand where it does.
+func (f *framing) endOfLine(line []byte) bool {
 	text := strings.TrimRight(string(line), "\r\n")
 	switch f.state {
 	case chunkEnd:
 		f.state = chunkSize
+		f.clear = f.clear && len(line) == 2 // Python skips two bytes here, whatever they are
+		return text == ""
 	case chunkTrailer:
 		if text == "" {
 			f.done = true
-		} else if len(f.trailer) < headLimit {
-			f.trailer = append(f.trailer, line...)
+			break
 		}
+		if len(f.trailer)+len(line) > headLimit {
+			return false
+		}
+		f.trailer = append(f.trailer, line...)
 	case chunkSize:
 		size, _, _ := strings.Cut(text, ";")
 		n, err := strconv.ParseInt(strings.TrimSpace(size), 16, strconv.IntSize)
-		switch {
-		case err != nil || n < 0:
-			f.kind = untilClose
-		case n == 0:
+		if err != nil || n < 0 {
+			return false
+		}
+		f.left, f.state = int(n), chunkData
+		if n == 0 {
 			f.state = chunkTrailer
-		default:
-			f.left, f.state = int(n), chunkData
 		}
 	}
+	return true
 }
 
 // headEnd returns the index after the empty line that ends a head, or -1. Only the
@@ -140,16 +163,122 @@ func headEnd(head []byte, from int) int {
 	}
 }
 
-// values returns the values of a header in the order they were sent.
+// values returns the values of a header in the order they were sent, with the spaces at their
+// end, which Python keeps. Its name can have a space before the colon: browsers and some servers
+// read it all the same.
 func values(head []byte, name string) []string {
 	var found []string
-	for i, line := range strings.Split(string(head), "\n") {
-		key, value, ok := strings.Cut(line, ":")
-		if i > 0 && ok && strings.EqualFold(strings.TrimSpace(key), name) {
-			found = append(found, strings.TrimSpace(value))
+	var value []byte // a buffer of its own: a header can go on for hundreds of thousands of lines
+	ours := false
+	_, lines, _ := bytes.Cut(head, []byte("\n"))
+	for line := range bytes.SplitSeq(lines, []byte("\n")) {
+		if goesOn(line) {
+			if ours {
+				value = bytes.TrimSpace(append(append(value, ' '), bytes.TrimSpace(line)...))
+			}
+			continue
+		}
+		if ours {
+			found = append(found, string(value))
+		}
+		key, rest, ok := bytes.Cut(line, []byte(":"))
+		if ours = ok && strings.EqualFold(string(bytes.TrimSpace(key)), name); ours {
+			value = append(value[:0], bytes.TrimSuffix(bytes.TrimLeft(rest, " \t"), []byte("\r"))...)
 		}
 	}
+	if ours {
+		found = append(found, string(value))
+	}
 	return found
+}
+
+// goesOn says that a line belongs to the header before it.
+func goesOn(line []byte) bool { return len(line) > 0 && (line[0] == ' ' || line[0] == '\t') }
+
+// aboutLength are the headers that say where a message ends.
+var aboutLength = []string{"content-length", "transfer-encoding"}
+
+// isOdd says that some programs read one of the headers and others do not: a line of it starts
+// with a space, or has one before its colon.
+func isOdd(head []byte, names ...string) bool {
+	ours := false
+	_, lines, _ := bytes.Cut(head, []byte("\n"))
+	for line := range bytes.SplitSeq(lines, []byte("\n")) {
+		if ours && goesOn(line) {
+			return true
+		}
+		name, _, _ := bytes.Cut(line, []byte(":"))
+		bare := bytes.TrimSpace(name)
+		ours = slices.ContainsFunc(names, func(name string) bool { return strings.EqualFold(string(bare), name) })
+		if ours && len(bare) != len(name) {
+			return true
+		}
+	}
+	return false
+}
+
+var statusLine = regexp.MustCompile(`^HTTP/1\.[01] [1-9][0-9][0-9][ \r\n]`)
+
+// hasOneStatus says that all programs read the same status in the head of an answer. Python, for
+// example, takes more than a space for the end of the version.
+func hasOneStatus(head []byte) bool { return statusLine.Match(head) && !hasLoneCR(head) }
+
+// isPlain says that they also find the same end of the head, and the same headers, as far as these
+// say where the answer ends. Python, for example, reads no header after a line without a colon.
+func isPlain(head []byte) bool {
+	if !hasOneStatus(head) || isOdd(head, aboutLength...) || hasLineOfSpaces(head) {
+		return false
+	}
+	_, lines, _ := bytes.Cut(head, []byte("\n"))
+	first := true
+	for line := range bytes.SplitSeq(lines, []byte("\n")) {
+		if !first && goesOn(line) {
+			continue
+		}
+		first = false
+		colon := bytes.IndexByte(line, ':')
+		if colon < 1 && len(line) > 0 && line[0] != '\r' {
+			return false
+		}
+		for _, c := range line[:max(0, colon)] {
+			if c <= ' ' || c > '~' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// hasNoBody says that no program looks for a body behind an interim answer, as aiohttp does behind
+// some that have a length.
+func hasNoBody(head []byte) bool {
+	other := func(length string) bool { return length != "0" }
+	return len(values(head, "transfer-encoding")) == 0 && !slices.ContainsFunc(values(head, "content-length"), other)
+}
+
+// hasLoneCR finds a CR without an LF. For Python a line ends there, and for curl the whole head
+// does if the CR starts a line.
+func hasLoneCR(head []byte) bool {
+	for {
+		i := bytes.IndexByte(head, '\r')
+		if i < 0 || i == len(head)-1 {
+			return false // the LF may still come
+		}
+		if head[i+1] != '\n' {
+			return true
+		}
+		head = head[i+2:]
+	}
+}
+
+// hasLineOfSpaces finds what ends a head for Ruby.
+func hasLineOfSpaces(head []byte) bool {
+	for line := range bytes.SplitSeq(head[:bytes.LastIndexByte(head, '\n')+1], []byte("\n")) {
+		if len(line) > 0 && line[0] != '\r' && len(bytes.TrimSpace(line)) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func hasToken(values []string, token string) bool {
@@ -168,8 +297,9 @@ func lengthOf(lengths []string) (n int, ok bool) {
 	if len(lengths) == 0 {
 		return 0, false
 	}
-	n, err := strconv.Atoi(lengths[0])
-	return n, err == nil && n >= 0 && lengths[0][0] != '+'
+	first := strings.TrimSpace(lengths[0])
+	n, err := strconv.Atoi(first)
+	return n, err == nil && n >= 0 && first[0] != '+'
 }
 
 func isChunked(encodings []string) bool {
@@ -183,26 +313,45 @@ func isChunked(encodings []string) bool {
 func requestFraming(head []byte) framing {
 	encodings, lengths := values(head, "transfer-encoding"), values(head, "content-length")
 	n, ok := lengthOf(lengths)
+	even := !isOdd(head, aboutLength...)
 	switch {
 	case isChunked(encodings):
 		plain := len(encodings) == 1 && encodings[0] == "chunked"
-		return framing{kind: chunked, clear: plain && len(lengths) == 0}
+		return framing{kind: chunked, clear: even && plain && len(lengths) == 0}
 	case ok && n > 0:
-		return framing{kind: fixedLength, left: n, clear: len(lengths) == 1 && len(encodings) == 0}
+		return framing{kind: fixedLength, left: n, clear: even && len(lengths) == 1 && len(encodings) == 0}
 	}
-	return framing{kind: noBody, done: true, clear: len(encodings) == 0 && (len(lengths) == 0 || ok && len(lengths) == 1)}
+	return framing{kind: noBody, done: true, clear: even && len(encodings) == 0 && (len(lengths) == 0 || ok && len(lengths) == 1)}
 }
 
 func responseFraming(head []byte, status int, method string) framing {
 	encodings, lengths := values(head, "transfer-encoding"), values(head, "content-length")
 	n, ok := lengthOf(lengths)
-	switch {
-	case method == "HEAD" || status == 204 || status == 304 || status < 200:
-		return framing{kind: noBody, done: true}
-	case isChunked(encodings):
-		return framing{kind: chunked}
-	case len(encodings) == 0 && ok:
-		return framing{kind: fixedLength, left: n, done: n == 0}
+	for i := range lengths { // clients take the first or the last, so the longest leaves nothing out
+		if other, valid := lengthOf(lengths[i:]); valid {
+			n = max(n, other)
+		}
 	}
-	return framing{kind: untilClose}
+	differ := func(values []string, value string) bool {
+		return slices.ContainsFunc(values, func(other string) bool { return !strings.EqualFold(other, value) })
+	}
+	if !differ(encodings, "identity") {
+		encodings = nil
+	}
+	// After a 205, curl and browsers read no body.
+	sure, plain := hasOneStatus(head), isPlain(head) && (status != 205 || ok && n == 0)
+	switch {
+	case method == "HEAD" || sure && (status == 204 || status == 304 || status < 200):
+		// Python reads chunks here all the same, unless it has sent HEAD.
+		return framing{kind: noBody, done: true, clear: sure && !hasLineOfSpaces(head) && (method == "HEAD" || len(encodings) == 0)}
+	case isChunked(encodings):
+		// Java goes by the length, Python sees no chunks if there is another coding, and Chrome sees
+		// none in HTTP/1.0.
+		clear := plain && len(lengths) == 0
+		unseen := !clear || differ(encodings, "chunked") || !bytes.HasPrefix(head, []byte("HTTP/1.1 "))
+		return framing{kind: chunked, clear: clear, unseen: unseen}
+	case ok && !hasToken(encodings, "chunked"):
+		return framing{kind: fixedLength, left: n, done: n == 0, clear: plain && len(encodings) == 0 && !differ(lengths, lengths[0])}
+	}
+	return framing{kind: untilClose, clear: plain && len(encodings)+len(lengths) == 0} // as it came, also with chunks
 }

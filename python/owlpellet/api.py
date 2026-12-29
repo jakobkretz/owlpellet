@@ -201,7 +201,7 @@ def send_request(
         raise ProxyError(f"The sender {command[0]} cannot be started: {exc.strerror}") from exc
     except subprocess.TimeoutExpired as exc:
         raise ProxyError("The sender did not end. The request may have reached the target") from exc
-    if done.returncode != 0:
+    if not done.stdout.endswith(b"\n"):  # else it says what happened, also when a signal ended it
         said = done.stderr.decode("utf-8", "replace").strip()[-500:]
         raise ProxyError(f"The sender failed: {said}")
     found = json.loads(done.stdout)
@@ -250,6 +250,9 @@ def scope_rules(
     ``action`` is get, list, create, update or delete. The lists hold host patterns such as
     ``*.shop.test``. A filter only narrows what is listed, it does not stop a request.
     """
+    actions = ("get", "list", "create", "update", "delete")
+    if action not in actions:
+        raise ProxyError(f"action is one of: {', '.join(actions)}")
     if action in {"get", "update", "delete"} and not scope_id:
         raise ProxyError(f"scope_id is required for {action}")
     if action in {"create", "update"} and not scope_name:
@@ -336,7 +339,7 @@ def _serve() -> None:
                 answer["result"] = _call(store, asked["method"], asked["arguments"])
         except ProxyError as exc:
             answer["error"] = str(exc)
-        except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+        except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
             answer["error"] = f"{asked['method']} failed: {type(exc).__name__}: {exc}"
         text = json.dumps(answer, default=_as_json)
         signal.alarm(0)

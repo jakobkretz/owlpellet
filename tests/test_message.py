@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import re
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from enum import Enum
 from typing import Any
+from urllib.parse import urlencode
+from uuid import UUID
 
 import pytest
 
@@ -28,6 +32,7 @@ _RAW = (
     b"POST /api/orders?id=1 HTTP/1.1\r\nhOsT: shop.test\r\nCookie: sid=1; lang=en\r\n"
     b"X-Two:a\r\nX-Two:  b \r\nContent-Length: 3\r\n\r\na=1"
 )
+_FORM_HEAD = b"POST /a?id=1 HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\n"
 
 
 def _sent(raw: bytes = _RAW, info: RequestInfo = _INFO, **changes: Any) -> bytes:
@@ -79,6 +84,11 @@ def test_cookies_in_several_lines_all_stay() -> None:
     assert _sent(raw, cookies={"csrf": "C", "new": "1"}) == (
         b"GET / HTTP/1.1\r\nCookie: session=A; csrf=C; new=1\r\nX: y\r\n\r\n"
     )
+
+
+def test_a_cookie_that_is_there_twice_does_not_keep_its_old_value() -> None:
+    raw = b"GET / HTTP/1.1\r\nCookie: sid=1; a=1; sid=9\r\n\r\n"
+    assert _sent(raw, cookies={"sid": "2"}) == raw.replace(b"sid=1; a=1; sid=9", b"sid=2; a=1")
 
 
 def test_an_unfinished_head_can_be_changed() -> None:
@@ -275,6 +285,8 @@ def test_a_removed_header_takes_its_folded_lines_along() -> None:
     raw = b"GET / HTTP/1.1\r\nA: 1\r\nAuthorization: x\r\n secret: y\r\n\tz\r\nB: 2\r\n c\r\n\r\n"
     left = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n c\r\n\r\n"
     assert _sent(raw, headers={"Authorization": None}) == left
+    replaced = left.replace(b"\r\nB:", b"\r\nAuthorization: new\r\nB:")
+    assert _sent(raw, headers={"Authorization": "new"}) == replaced
 
 
 def test_removed_framing_and_a_new_body() -> None:
@@ -322,9 +334,117 @@ def test_json_changes_of_the_wrong_kind_are_an_error(change: dict[str, Any]) -> 
         _sent(b"POST / HTTP/1.1\r\n\r\n{}", **change)
 
 
+@pytest.mark.parametrize(
+    ("body", "form", "changed"),
+    [
+        (b"id=1&b=a%20b&x&id=9", {"id": 2, "new": "a&b"}, b"id=2&b=a%20b&x&new=a%26b"),
+        (b"user%5Bid%5D=1&b=2", {"user[id]": "3"}, b"user%5Bid%5D=3&b=2"),
+        (b"id=1&b=2", {"id": ["3", "4"]}, b"id=3&id=4&b=2"),
+        (b"id=1&b=2", {"id": None}, b"b=2"),
+        (b"id=1", {"id": None}, b""),
+        (b"", {"id": 1}, b"id=1"),
+        (b"a=\xff&id=1", {"id": "\u00e4"}, b"a=\xff&id=%C3%A4"),
+        (b"[0].Id=1", {"[0].Id": 2}, b"%5B0%5D.Id=2"),
+        (b"a=1", {"a": True, "b": [False, 1.5, b"\xff"]}, b"a=true&b=false&b=1.5&b=%FF"),
+    ],
+)
+def test_fields_of_a_form_change_in_place(
+    body: bytes, form: dict[str, Any], changed: bytes
+) -> None:
+    raw = _FORM_HEAD + b"Content-Length: %d\r\n\r\n" % len(body) + body
+    assert _sent(raw, form=form) == (
+        _FORM_HEAD + b"Content-Length: %d\r\n\r\n" % len(changed) + changed
+    )
+    assert _sent(raw, form={"other": None}) == _sent(raw, form={}) == raw
+
+
+def test_a_form_together_with_other_changes() -> None:
+    chunked = _FORM_HEAD + b"Transfer-Encoding: chunked\r\n\r\n4\r\nid=1\r\n0\r\n\r\n"
+    assert _sent(chunked, form={"id": 20}) == _FORM_HEAD + b"Content-Length: 5\r\n\r\nid=20"
+    raw = _FORM_HEAD + b"\r\nid=1"
+    assert _sent(raw, body="b=1", form={"b": 2}).endswith(b"\r\n\r\nb=2")
+    packed = _FORM_HEAD + b"Content-Encoding: gzip\r\n\r\n\x1f\x8b"
+    assert _sent(packed, body="b=1", form={"b": 2}).endswith(b"\r\n\r\nb=2")
+    assert _sent(raw, params={"id": 3}, form={"id": 2}).startswith(b"POST /a?id=3 ")
+    assert _sent(raw, form={"id": 2}, headers={"Content-Length": "99"}).endswith(b" 99\r\n\r\nid=2")
+    typed = {"content-type": "application/x-www-form-urlencoded; charset=utf-8"}
+    assert _sent(b"POST / HTTP/1.1\r\n\r\n", headers=typed, form={"a": 1}).endswith(b"\r\n\r\na=1")
+
+
+@pytest.mark.parametrize(
+    ("raw", "problem"),
+    [
+        (_FORM_HEAD + b'\r\n {"id": 1}', "body is JSON.*Use json"),
+        (_FORM_HEAD + b"Content-Encoding: gzip\r\n\r\n\x1f\x8b", "compressed .gzip.*new body"),
+        (_RAW, "x-www-form-urlencoded, and here it is missing.*headers too"),
+        (b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\n\r\n", "multipart"),
+        (
+            b"POST / HTTP/1.1\r\nContent-Type: a\xff\r\n\r\n[1]",
+            "here it is a\N{REPLACEMENT CHARACTER}",
+        ),
+    ],
+)
+def test_form_does_not_spoil_another_body(raw: bytes, problem: str) -> None:
+    with pytest.raises(ProxyError, match=problem):
+        _sent(raw, form={"id": "2"})
+
+
+def test_another_type_makes_no_form_of_a_multipart_body() -> None:
+    typed = {"Content-Type": "application/x-www-form-urlencoded"}
+    raw = b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\n\r\n"
+    with pytest.raises(ProxyError, match=r"boundary=x\. Use json or body instead$"):
+        _sent(raw + b"--x--\r\n", form={"id": 2}, headers=typed)
+    untyped = b"POST / HTTP/1.1\r\n\r\nid=1"
+    for request, body in ((raw, {}), (raw + b"--x--\r\n", {"body": "id=1"}), (untyped, {})):
+        assert _sent(request, **body, form={"id": 2}, headers=typed).endswith(b"\r\n\r\nid=2")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    ["id=2", [["id", 2]], *({"id": wrong} for wrong in ({"a": 2}, [{"a": 2}], [[2]], [None]))],
+)
+def test_fields_of_the_wrong_kind_are_an_error(fields: Any) -> None:
+    for change in ({"params": fields}, {"form": fields}):
+        with pytest.raises(ProxyError, match="hold names and values"):
+            _sent(_FORM_HEAD + b"\r\nid=1", **change)
+
+
+class _Role(str, Enum):  # noqa: UP042 - str() of a StrEnum would be its value
+    ADMIN = "an admin"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _Role.ADMIN,
+        "a b&c=ü%2B+/~",
+        b"\xff a",
+        UUID(int=1),
+        Decimal("1.50"),
+        date(2026, 1, 2),
+        1.0,
+        -3,
+        (1, "a", b"b"),
+        {2},
+        range(3),
+        [],
+        "",
+    ],
+)
+def test_fields_are_written_as_urlencode_writes_them(value: Any) -> None:
+    for name in ("new", "a b&c=ü", b"\xff", 7):
+        fields = {name: value}
+        written = "&".join(filter(None, ["id=1", urlencode(fields, doseq=True)])).encode()
+        sent = _sent(_FORM_HEAD + b"\r\nid=1", params=fields, form=fields)
+        assert sent.startswith(b"POST /a?" + written + b" HTTP/1.1\r\n"), (name, value)
+        assert sent.endswith(b"\r\n\r\n" + written), (name, value)
+    enums = {_Role.ADMIN: [_Role.ADMIN]}  # of these, urlencode writes the name
+    assert b"&an+admin=an+admin HTTP" in _sent(params=enums)
+
+
 def test_a_misspelled_change_is_an_error_not_an_unchanged_request() -> None:
     with pytest.raises(
-        ProxyError, match=r"'header'.*url, params, headers, body, json, json_remove, cookies"
+        ProxyError, match=r"'header'.*url, params, headers, body, form, json, json_remove, cookies"
     ):
         modified(_INFO, _RAW, {"header": {"A": "b"}})
     with pytest.raises(ProxyError, match="empty"):
@@ -385,6 +505,13 @@ def test_a_response_is_shown_with_its_real_length() -> None:
     assert len(shown["body"]) == 8192
 
 
+def test_every_value_of_a_header_is_shown() -> None:
+    raw = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=1\r\nA: b\r\nset-cookie: csrf=2\r\n\r\n"
+    shown = response_summary(raw)
+    assert shown is not None
+    assert shown["headers"] == {"Set-Cookie": "sid=1\ncsrf=2", "A": "b"}
+
+
 def test_a_secret_at_the_cut_of_a_response_is_masked() -> None:
     raw = b"HTTP/1.1 200 OK\r\n\r\n" + b"x" * 8186 + b"tok-123456789"
     shown = response_summary(raw, mask=lambda text: text.replace("tok-123456789", "***"))
@@ -412,6 +539,18 @@ def test_bytes_that_are_no_text_can_be_shown() -> None:
 
 def test_a_placeholder_in_a_parameter_is_not_encoded() -> None:
     changes = {"params": {"t": "{{key}} b"}}
-    kept = modified(_INFO, _RAW, changes, placeholders=re.compile(r"\{\{\w+\}\}"))
-    assert kept.url.endswith("t={{key}}+b")
+    for value in ("{{key}} b", b"{{key}} b"):
+        changed = {"params": {"t": value}}
+        kept = modified(_INFO, _RAW, changed, placeholders=re.compile(r"\{\{\w+\}\}"))
+        assert kept.url.endswith("t={{key}}+b")
+    form = {"form": changes["params"]}
+    kept = modified(_INFO, _FORM_HEAD + b"\r\n", form, placeholders=re.compile(r"\{\{\w+\}\}"))
+    assert kept.request.body == "t={{key}}+b"
     assert modified(_INFO, _RAW, changes).url.endswith("t=%7B%7Bkey%7D%7D+b")
+
+
+def test_only_new_fields_hold_placeholders() -> None:
+    raw = _FORM_HEAD + b"\r\nq=%7B%7Bkey%7D%7D&id=1"
+    form = {"form": {"id": "{{key}}", "{{name}} x": 2}}
+    kept = modified(_INFO, raw, form, placeholders=re.compile(r"\{\{\w+\}\}"))
+    assert kept.request.body == "q=%7B%7Bkey%7D%7D&id={{key}}&{{name}}+x=2"

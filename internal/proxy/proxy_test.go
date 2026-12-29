@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,11 +16,16 @@ import (
 	"net/url"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	framing2 "golang.org/x/net/http2"
 )
 
 type rig struct {
@@ -63,6 +69,17 @@ func startWith(t *testing.T, change func(*proxy)) *rig {
 		}
 	})
 	return r
+}
+
+func (r *rig) waitForStart() {
+	for range 100 {
+		if c, err := net.Dial("tcp", r.address); err == nil {
+			c.Close()
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	r.t.Fatal("the proxy did not start")
 }
 
 // entries waits for n of them and fails when there are more.
@@ -162,6 +179,7 @@ func TestOddRequestsPassUnchanged(t *testing.T) {
 		"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n1;ext=1\r\na\r\n0\r\nTrailer: 1\r\n\r\nGET /smuggled HTTP/1.1\r\nX: ",
 		"FOO  /d  HTTP/9.9\r\n\r\n",
 		"POST /e HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc",
+		"POST /f HTTP/1.1\r\nHost: x\r\n Content-Length: 3\r\n\r\nabc",
 	}
 	r := start(t)
 	for _, request := range requests {
@@ -309,6 +327,55 @@ func TestHTTP2WithAndWithoutTLS(t *testing.T) {
 	}
 }
 
+// Browsers send the priority, and some servers pad what they send.
+func TestHTTP2PriorityAndPaddingAreNoContent(t *testing.T) {
+	var client, target bytes.Buffer
+	c, s := framing2.NewFramer(&client, nil), framing2.NewFramer(&target, nil)
+	_ = c.WriteHeaders(framing2.HeadersFrameParam{StreamID: 1, BlockFragment: fields(":method", "POST", ":path", "/a", "x-a", "b"), EndHeaders: true, PadLength: 5, Priority: framing2.PriorityParam{Exclusive: true, Weight: 255}})
+	_ = c.WriteDataPadded(1, false, []byte("hel"), make([]byte, 9))
+	_ = c.WriteDataPadded(1, true, []byte("lo"), nil)
+	_ = s.WriteHeaders(framing2.HeadersFrameParam{StreamID: 1, BlockFragment: fields(":status", "200"), EndHeaders: true, PadLength: 3})
+	_ = s.WriteDataPadded(1, true, []byte("answer"), make([]byte, 200))
+	for _, size := range []int{1, 7, 1000} {
+		var turns []string
+		for part := range slices.Chunk(client.Bytes(), size) {
+			turns = append(turns, string(part), "")
+		}
+		for part := range slices.Chunk(target.Bytes(), size) {
+			turns = append(turns, "", string(part))
+		}
+		found := recorded(t, http2Reader, turns...)
+		if len(found) != 1 || string(found[0].head) != "POST /a HTTP/2.0\r\nx-a: b\r\n\r\n" || string(found[0].request.data) != "hello" || string(found[0].answer.data) != "answer" || len(found[0].notes) > 0 {
+			t.Errorf("in pieces of %d: %+v", size, found)
+		}
+	}
+}
+
+func TestTheDurationIsTheWaitForTheAnswer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(200 * time.Millisecond)
+		w.WriteHeader(200)
+		_ = http.NewResponseController(w).Flush()
+		time.Sleep(300 * time.Millisecond)
+	}))
+	defer server.Close()
+	r := start(t)
+	body, slow := io.Pipe()
+	go func() { time.Sleep(300 * time.Millisecond); fmt.Fprint(slow, "body"); slow.Close() }()
+	answer, err := client(r, func(*http.Transport) {}).Post(server.URL, "text/plain", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, answer.Body)
+	answer.Body.Close()
+	r.entries(1)
+	var ms int
+	if err := r.out.db.QueryRow("SELECT roundtrip_ms FROM exchanges").Scan(&ms); err != nil || ms < 190 || ms > 450 {
+		t.Errorf("%d ms, %v", ms, err)
+	}
+}
+
 func TestTargetProblemsReachTheClientAndTheHistory(t *testing.T) {
 	r := start(t)
 	c := r.dial()
@@ -317,13 +384,19 @@ func TestTargetProblemsReachTheClientAndTheHistory(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 	c = r.dial()
+	fmt.Fprint(c, "POST http://127.0.0.1:1/body HTTP/1.1\r\nContent-Length: 3\r\n\r\na=1")
+	if got, _ := io.ReadAll(c); !strings.HasPrefix(string(got), "HTTP/1.1 502") || strings.Contains(string(got), "recorded") {
+		t.Errorf("%q", got)
+	}
+	r.entries(2)
+	c = r.dial()
 	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\n\r\n", r.address)
 	if got, _ := io.ReadAll(c); !strings.Contains(string(got), "does not connect to itself") {
 		t.Errorf("%q", got)
 	}
-	for i, want := range []string{"GET /y dial", "CONNECT " + r.address + " the proxy"} {
-		e := r.entries(2)[i]
-		if got := e.method + " " + e.path + " " + e.note; !strings.HasPrefix(got, want) || e.status != -1 {
+	for i, want := range []string{"GET /y dial.*refused", "POST /body dial.*refused; " + noteIncomplete, "CONNECT " + r.address + " the proxy.*itself"} {
+		e := r.entries(3)[i]
+		if got := e.method + " " + e.path + " " + e.note; !regexp.MustCompile("^"+want+"$").MatchString(got) || e.status != -1 {
 			t.Errorf("%q instead of %q", got, want)
 		}
 	}
@@ -335,9 +408,9 @@ func TestUnfinishedAndOddAnswersAreRecorded(t *testing.T) {
 		{"HEAD / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "", ""},
 		{"GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\npart", noteTargetLeft, "part"},
 		{"GET / HTTP/1.1\r\n\r\n", "SSH-2.0-x\r\n", "the answer is not HTTP", "SSH-2.0-x\r\n"},
-		{"GET / HTTP/1.1\r\nno end", "HTTP/1.1 408 Too slow\r\nContent-Length: 0\r\n\r\n", noteTargetLeft, ""},
+		{"GET / HTTP/1.1\r\nno end", "HTTP/1.1 408 Too slow\r\nContent-Length: 0\r\n\r\n", noteTargetLeft + "; " + noteIncomplete, ""},
 		{"GET / HTTP/1.1\r\n\r\n", "", noteTargetLeft, ""},
-		{"GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 103 Early Hints\r\n\r\n", noteTargetLeft, ""},
+		{"GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 100 Continue\r\n\r\n", noteTargetLeft, ""},
 	}
 	for _, c := range cases {
 		r := start(t)
@@ -353,7 +426,7 @@ func TestUnfinishedAndOddAnswersAreRecorded(t *testing.T) {
 		if e.note != c.wantNote || !bytes.HasSuffix(e.answer, []byte(c.wantBody)) || string(e.request) != c.request {
 			t.Errorf("%q: %+v %q", c.answer, e.note, e.answer)
 		}
-		if final := c.answer != "" && !strings.HasPrefix(c.answer, "HTTP/1.1 103"); final != (e.status >= 0) {
+		if final := c.answer != "" && !strings.HasPrefix(c.answer, "HTTP/1.1 100"); final != (e.status >= 0) {
 			t.Errorf("%q: status %d", c.answer, e.status)
 		}
 	}
@@ -373,6 +446,26 @@ func TestMoreAnswersThanRequests(t *testing.T) {
 	}
 }
 
+// Ruby and curl go on without a body that was refused. The request can come in pieces.
+func TestAfterARefusalTheNextRequestIsNoBody(t *testing.T) {
+	const refusal = "HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n"
+	for _, length := range []string{"Content-Length: 99", "Transfer-Encoding: chunked"} {
+		for _, pieces := range [][]string{{"GET /2 HTTP/1.1\r\n\r\n"}, {"GET /", "2 HTTP/1.1\r\n", "\r\n"}, {"\r\nDELETE /2 b HTTP/1.1\r\n\r\n"}, {"OPTIONS * HTTP/1.1\r\n\r\n"}, {"GET  /2 HTTP/1.1\r\n\r\n"}} {
+			if len(length) < 20 && strings.HasPrefix(pieces[0], "GET  ") {
+				continue // this can only be a body
+			}
+			turns := []string{"POST /1 HTTP/1.1\r\nExpect: 100-continue\r\n" + length + "\r\n\r\n", refusal}
+			for _, piece := range pieces {
+				turns = append(turns, piece, "")
+			}
+			found := recorded(t, nil, append(turns, "", refusal, "GET /3 HTTP/1.1\r\n\r\n", refusal)...)
+			if len(found) != 3 || found[0].path != "/1" || !strings.HasSuffix(strings.Join(pieces, ""), string(found[1].head)) || found[1].status != 401 || len(found[1].notes) > 0 || found[2].path != "/3" || found[2].status != 401 {
+				t.Errorf("%s %q: %+v", length, pieces, found)
+			}
+		}
+	}
+}
+
 func TestRefusedBodyDoesNotSwallowTheNextRequest(t *testing.T) {
 	const first = "POST /1 HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 9\r\n\r\n"
 	const second = "GET /2 HTTP/1.1\r\n\r\n"
@@ -389,8 +482,49 @@ func TestRefusedBodyDoesNotSwallowTheNextRequest(t *testing.T) {
 	read(t, c, len(answer))
 	fmt.Fprint(c, second)
 	read(t, c, len(answer))
-	if found := r.entries(2); found[0].path != "/1" || found[1].path != "/2" || found[1].status != 417 {
+	if found := r.entries(2); found[0].path != "/1" || found[0].note != noteIncomplete || found[1].path != "/2" || found[1].status != 417 || found[1].note != "" {
 		t.Errorf("%+v", found)
+	}
+}
+
+// Go sends a body that the target has refused all the same.
+func TestABodyAfterItsRefusalIsNoRequest(t *testing.T) {
+	const next, refusal = "GET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n"
+	for _, test := range []struct {
+		length string
+		pieces []string
+	}{
+		{"Content-Length: 10", []string{"0123456789"}},
+		{"Content-Length: 10", []string{"01234"}}, // the client leaves within it
+		{"Content-Length: 21", []string{"0", "GET / HTTP/1.1\r\n\r\nab"}},
+		{"Content-Length: 10", []string{"\r\n{\"a\": 1}"}},
+		{"Transfer-Encoding: chunked", []string{"a\r\n01234", "56789\r\n0\r\n\r\n"}},
+	} {
+		t.Run(fmt.Sprintf("%.6q", test.pieces), func(t *testing.T) {
+			turns := []string{"POST /1?a HTTP/1.1\r\nExpect: 100-continue\r\n" + test.length + "\r\n\r\n", refusal}
+			for _, piece := range test.pieces {
+				turns = append(turns, piece, "")
+			}
+			body, entries, notes := strings.Join(test.pieces, ""), 3, []string{noteLateBody}
+			if body == "01234" {
+				entries, notes = 2, []string{noteLateBody, noteTargetLeft, noteIncomplete}
+			} else {
+				turns = append(turns, next[:5], "", next[5:], refusal)
+			}
+			found := recorded(t, nil, turns...)
+			if len(found) != entries {
+				t.Fatalf("%+v", found)
+			}
+			if e := found[0]; e.method != "POST" || e.status != 401 || !slices.Equal(e.notes, []string{noteIncomplete}) {
+				t.Errorf("%+v", e)
+			}
+			if e := found[1]; e.method != "" || e.path != "/1?a" || e.status != 0 || len(e.head) > 0 || string(e.request.data) != body || !slices.Equal(e.notes, notes) || !found[0].created.Before(e.created) {
+				t.Errorf("%+v", e)
+			}
+			if e := found[entries-1]; entries == 3 && (e.method != "GET" || e.path != "/2" || e.status != 401 || len(e.notes) > 0 || !found[1].created.Before(e.created)) {
+				t.Errorf("%+v", e)
+			}
+		})
 	}
 }
 
@@ -413,12 +547,22 @@ func TestABodyAfterAnEarlySuccessBelongsToItsRequest(t *testing.T) {
 }
 
 func TestOneBrokenHandshakeDoesNotMakeATargetOld(t *testing.T) {
+	t.Run("a reset, as from a busy server", func(t *testing.T) { brokenOnce(t, func(c *net.TCPConn) { _ = c.SetLinger(0) }) })
+	t.Run("the alert internal_error", func(t *testing.T) {
+		brokenOnce(t, func(c *net.TCPConn) {
+			_, _ = c.Read(make([]byte, 5000))
+			fmt.Fprint(c, "\x15\x03\x03\x00\x02\x02\x50")
+		})
+	})
+}
+
+func brokenOnce(t *testing.T, breaks func(*net.TCPConn)) {
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "ok") }))
 	defer target.Close()
 	var tries atomic.Int32
 	address := raw(t, func(c *net.TCPConn) {
 		if tries.Add(1) == 1 {
-			_ = c.SetLinger(0) // a reset, as from a busy server
+			breaks(c)
 			return
 		}
 		to, err := net.Dial("tcp", target.Listener.Addr().String())
@@ -530,12 +674,29 @@ func TestTLSThatCannotBeOpenedPassesUnread(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 	c.Close()
-	if e := r.entries(1)[0]; e.method != "CONNECT" || !strings.Contains(e.note, "passed on unread") {
-		t.Errorf("%+v", e)
+	r.entries(1)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = r.tunnel(l.Addr().String())
+	l.Close() // so the second connection, the unread one, fails
+	fmt.Fprint(c, hello)
+	_, _ = io.ReadAll(c)
+	for i, want := range []string{"was passed on unread", "could not be passed on: dial tcp"} {
+		if e := r.entries(2)[i]; e.method != "CONNECT" || !strings.Contains(e.note, want) {
+			t.Errorf("%+v", e)
+		}
+	}
+	var unmarked int
+	if err := r.out.db.QueryRow("SELECT count(*) FROM exchanges WHERE NOT is_tls").Scan(&unmarked); err != nil || unmarked > 0 {
+		t.Errorf("%d entries say that there was no TLS, %v", unmarked, err)
 	}
 }
 
-func TestOldServersAreReachedWithOpenSSL(t *testing.T) {
+// oldServer has nothing but what Go does not speak.
+func oldServer(t *testing.T, options ...string) (address string) {
+	t.Helper()
 	if err := exec.Command("openssl", "s_client", "-help").Run(); err != nil {
 		t.Skip("no OpenSSL here")
 	}
@@ -544,14 +705,15 @@ func TestOldServersAreReachedWithOpenSSL(t *testing.T) {
 	if out, err := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-subj", "/CN=old").CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
-	l, _ := net.Listen("tcp", "127.0.0.1:0")
-	address := l.Addr().String()
-	l.Close()
-	server := exec.Command("openssl", "s_server", "-accept", address, "-key", key, "-cert", cert, "-tls1_2", "-cipher", "DHE-RSA-AES128-SHA:@SECLEVEL=0", "-www")
+	address = unused(t)
+	server := exec.Command("openssl", append([]string{"s_server", "-accept", address, "-key", key, "-cert", cert, "-tls1_2", "-cipher", "DHE-RSA-AES128-SHA:@SECLEVEL=0"}, options...)...)
+	if _, err := server.StdinPipe(); err != nil { // without one, it ends at once
+		t.Fatal(err)
+	}
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = server.Process.Kill(); _ = server.Wait() }()
+	t.Cleanup(func() { _ = server.Process.Kill(); _ = server.Wait() })
 	for range 50 {
 		if c, err := net.Dial("tcp", address); err == nil {
 			c.Close()
@@ -559,6 +721,119 @@ func TestOldServersAreReachedWithOpenSSL(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	return address
+}
+
+func unused(t *testing.T) (address string) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().String()
+}
+
+// relayed says on the channel when the connection to the server ended on the side of the proxy.
+func relayed(t *testing.T, server string) (address string, ended chan struct{}) {
+	ended = make(chan struct{}, 9)
+	return raw(t, func(c *net.TCPConn) {
+		to, err := net.Dial("tcp", server)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer to.Close()
+		go func() { _, _ = io.Copy(c, to) }()
+		_, _ = io.Copy(to, c)
+		ended <- struct{}{}
+	}), ended
+}
+
+func TestAnAnswerThatOpenSSLCouldNotFinishIsNotWhole(t *testing.T) {
+	server := oldServer(t)
+	for how, want := range map[string]error{"closed": io.EOF, "reset": io.ErrUnexpectedEOF, "killed": io.ErrUnexpectedEOF} {
+		end := make(chan struct{})
+		address := raw(t, func(c *net.TCPConn) {
+			to, err := net.Dial("tcp", server)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer to.Close()
+			go func() { _, _ = io.Copy(to, c) }()
+			go func() { _, _ = io.Copy(c, to) }()
+			<-end
+			if how == "reset" {
+				_ = c.SetLinger(0)
+			}
+		})
+		conn, _, err := newProxy(nil, nil, 0).openSSL(address, &tls.ClientHelloInfo{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if how == "killed" {
+			_ = conn.(*child).process.Process.Signal(syscall.SIGTERM)
+		} else {
+			close(end)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := conn.Read(make([]byte, 100)); !errors.Is(err, want) {
+			t.Errorf("%s: %v", how, err)
+		}
+		if how == "killed" {
+			close(end)
+		}
+		conn.Close()
+	}
+}
+
+func TestOpenSSLEndsWithTheProxy(t *testing.T) {
+	server, ended := relayed(t, oldServer(t))
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	folder, own, done := t.TempDir(), unused(t), make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{Listen: own, History: filepath.Join(folder, "h.db"), Authority: filepath.Join(folder, "ca")})
+	}()
+	r := &rig{t: t, address: own}
+	r.waitForStart()
+	c := tls.Client(r.tunnel(server), &tls.Config{InsecureSkipVerify: true})
+	if _, err := io.WriteString(c, "GET / HTTP/1.1\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	<-ended // the first try, without OpenSSL
+	stop()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Error("OpenSSL goes on without the proxy")
+	}
+}
+
+func TestAStopEndsAHandshakeOfOpenSSL(t *testing.T) {
+	if err := exec.Command("openssl", "s_client", "-help").Run(); err != nil {
+		t.Skip("no OpenSSL here")
+	}
+	silent := raw(t, func(c *net.TCPConn) {
+		if n, _ := c.Read(make([]byte, 1000)); n == 0 {
+			return // the connection before that of OpenSSL
+		}
+		_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM) // would end this test, too
+		_, _ = io.Copy(io.Discard, c)
+	})
+	begun := time.Now()
+	found, entries := sentTo(t, silent, true, "GET / HTTP/1.1\r\n\r\n", connectTime, func(p *proxy) { p.old.Store(silent, true) })
+	if found.Error != "TLS with the target failed: OpenSSL: stopped within the handshake" || found.Stopped != syscall.SIGTERM || len(entries) != 1 || time.Since(begun) > connectTime/2 {
+		t.Errorf("%+v after %v", found, time.Since(begun))
+	}
+}
+
+func TestOldServersAreReachedWithOpenSSL(t *testing.T) {
+	address := oldServer(t, "-www")
 	r := start(t)
 	for range 2 {
 		response, err := client(r, func(t *http.Transport) { t.DisableKeepAlives = true }).Get("https://" + address + "/")

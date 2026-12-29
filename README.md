@@ -9,7 +9,7 @@ An owl pellet holds what the owl ate, intact, and is taken apart to see it. owlp
 - **Searchable.** A small search language over the whole history: `host=shop.test status>=400 -ext=js`.
 - **Explains itself to AI agents.** The package has the text for an agent's tools, made from the code, so a new version brings its new functions along. See [Building owlpellet into an AI agent](docs/agents.md).
 - **Made for several agents.** They share one history. Each entry can name the agent that sent it, and a repeat names its original: `agent=scanner-1`, `repeats=12`.
-- **Repeatable.** Send a recorded request again with one parameter or JSON field changed, another method or no login, and everything else untouched, or send any bytes you like.
+- **Repeatable.** Send a recorded request again with one parameter, form field or JSON field changed, another method or no login, and everything else untouched, or send any bytes you like.
 
 owlpellet was written for [amberowl](https://github.com/jakobkretz/amberowl), an AI pentesting tool. It is young: the first version is from December 2026, and names and tables may still change.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -29,8 +30,15 @@ class ProxyError(Exception):
     """The proxy refused a call or failed at it, for example over a bad filter."""
 
 
-# From the proxy, see cutNote in internal/proxy/session.go.
-_CUT_BODY = "bytes of the request body were recorded"
+# From the proxy, see noteCut, noteBroken, noteIncomplete and noteLateBody in
+# internal/proxy/session.go.
+_INCOMPLETE = (
+    "bytes of the request body were recorded",
+    "the client stopped sending within the request",
+    "the request is not complete",
+)
+_ONLY_A_BODY = "the body of a request that the target had already refused"
+_HEAD_END = re.compile(rb"\n\r?\n")
 
 
 @dataclass(frozen=True)
@@ -111,9 +119,15 @@ class Exchange:
         """The reason why this entry cannot be sent again as a request."""
         if self.request.method == "WEBSOCKET":
             return "This is a WebSocket message. Only the request that opened it can be repeated"
-        if not new_body and _CUT_BODY in (self.note or ""):
-            return "The recorded request body is not complete. Give a new body, or send it yourself"
-        return None
+        if not self.request_raw or _ONLY_A_BODY in (self.note or ""):
+            return f"This entry has no request: {self.note or 'only an answer was recorded'}"
+        if not any(said in (self.note or "") for said in _INCOMPLETE):
+            return None
+        if not _HEAD_END.search(self.request_raw or b""):
+            return "The recorded request ends within its headers. Send it yourself"
+        if new_body:
+            return None
+        return "The recorded request body is not complete. Give a new body, or send it yourself"
 
 
 @dataclass(frozen=True)

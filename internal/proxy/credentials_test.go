@@ -21,11 +21,12 @@ func capturing(t *testing.T, length int) (address string, got chan string) {
 }
 
 func TestCredentialsForTheProxyStayInTheProxy(t *testing.T) {
-	const kept = "Host: x\r\nX-Proxy-Authorization: a\r\nA: 1\r\n folded\r\nProxy-Authorizations: b\r\nProxy-Authenticate: c\r\n\r\n"
+	const kept = "Host: x\r\nX-Proxy-Authorization: a\r\nA: 1\r\n folded\r\nProxy-Authorizations: b\r\nProxy-Authenticate: c\r\nProxy-Connection\r\n\r\n"
 	for name, line := range map[string]string{
 		"plain":  credentials,
 		"case":   "pROXY-aUTHORIZATION:Basic c2VjcmV0\r\n",
 		"twice":  credentials + credentials,
+		"spaced": "Proxy-Authorization : Basic c2VjcmV0\r\nProxy-Connection\t: close\r\n",
 		"folded": "Proxy-Authorization: Basic\r\n c2VjcmV0\r\n\tc2VjcmV0\r\n",
 	} {
 		t.Run(name, func(t *testing.T) {

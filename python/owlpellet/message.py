@@ -12,16 +12,18 @@ puts the values in right before the request is sent, and ``response_summary`` ma
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, replace
+from itertools import chain
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote_plus, unquote_plus, urlencode, urlsplit
+from urllib.parse import quote_plus, unquote_plus, urlsplit
 
 from owlpellet.backend import ProxyError, Target
 from owlpellet.json_body import with_values, without_values
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from owlpellet.backend import RequestInfo
 
@@ -30,17 +32,25 @@ if TYPE_CHECKING:
 MODIFICATIONS = {
     "method": "another method, such as PUT. The body stays as it is",
     "url": "another absolute URL. A new host also sets the Host header, unless headers names Host",
-    "params": "query parameters to set, by name. A list gives the parameter once for each "
-    "value, None removes it",
+    "params": "query parameters to set in the address, by name. A list gives the parameter once "
+    "for each value, None removes it. A field of the body is changed with form or json",
     "headers": "headers to set, by name. None removes the header",
     "body": "the whole new body. Content-Length is measured, unless headers names Content-Length "
     'or sets Transfer-Encoding. "" sends no body',
+    "form": "fields to set in a form body (application/x-www-form-urlencoded), by name. A list "
+    "gives the field once for each value, None removes it. The rest of the body stays byte for "
+    "byte. A multipart body needs a whole new body",
     "json": 'values to set in a JSON body, by path: {"user.id": 2, "items.0.price": 1}. Lists '
     "count from 0, the next free number adds an entry. None sets null. The rest of the body "
     "stays byte for byte. A path that starts with / is a JSON pointer, for keys with a dot",
     "json_remove": 'a list of paths to remove from a JSON body: ["user.role"]',
     "cookies": "cookies to set, by name. The others stay, None removes the cookie",
 }
+_FORM = "application/x-www-form-urlencoded"
+_FIELDS_WANTED = (
+    'params and form hold names and values, for example {"id": 2, "user[name]": "a"}. '
+    "A value is text, a number, true, false, a list of them, or None"
+)
 _FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
 # Without a length, some servers answer these with 411 even when there is no body.
 _LENGTH_EXPECTED = frozenset({"POST", "PUT", "PATCH"})
@@ -101,12 +111,9 @@ class RequestText:
     def with_headers(self, changes: dict[str, str]) -> RequestText:
         """Each header in ``changes`` once, in its old place if it was there already."""
         left = {name.lower(): (name, value) for name, value in changes.items()}
-        wanted = set(left)
         lines: list[str] = []
-        for line in self.lines:
-            header = _header(line)
-            key = header[0].lower() if header else ""
-            if key not in wanted:
+        for line, key, changed in self._marked(set(left)):
+            if not changed:
                 lines.append(line)
             elif key in left:
                 lines.append(self._line(*left.pop(key)))
@@ -116,16 +123,17 @@ class RequestText:
         return replace(self, lines=tuple(lines), first_end=self.first_end or self.line_end)
 
     def without_headers(self, names: Iterable[str]) -> RequestText:
-        gone = {name.lower() for name in names}
-        kept: list[str] = []
-        dropped = False
+        marked = self._marked({name.lower() for name in names})
+        return replace(self, lines=tuple(line for line, _, dropped in marked if not dropped))
+
+    def _marked(self, names: set[str]) -> Iterator[tuple[str, str, bool]]:
+        """Each line with its name, and whether it belongs to one of the headers ``names``."""
+        theirs = False
         for line in self.lines:
+            key = (_header(line) or ("", ""))[0].lower()
             # A line that starts with a space belongs to the header before it.
-            follows = dropped and line.startswith((" ", "\t"))
-            dropped = follows or (_header(line) or ("", ""))[0].lower() in gone
-            if not dropped:
-                kept.append(line)
-        return replace(self, lines=tuple(kept))
+            theirs = (theirs and line.startswith((" ", "\t"))) or key in names
+            yield line, key, theirs
 
     def _line(self, name: str, value: str) -> str:
         return f"{name}: {value}{self.line_end}"
@@ -184,7 +192,7 @@ def address(info: RequestInfo | Target, path: str) -> str:
 
 @dataclass(frozen=True)
 class Draft:
-    """A changed request before it is sent. ``url`` and headers may hold placeholders."""
+    """A changed request before it is sent. ``url``, headers and body may hold placeholders."""
 
     url: str
     request: RequestText
@@ -223,7 +231,8 @@ def modified(
     """The recorded request with ``modifications``; without any it is the same bytes.
 
     ``None`` as the value of a parameter, header or cookie removes it.
-    What matches ``placeholders`` in ``params`` is not encoded, so it can be filled in later.
+    What matches ``placeholders`` in ``params`` and ``form`` is not encoded, so it can be
+    filled in later.
     """
     unknown = [name for name in modifications if name not in MODIFICATIONS]
     if unknown:
@@ -263,7 +272,7 @@ def modified(
             removed.discard("cookie")
         else:
             removed.add("cookie")
-    request = _with_new_body(request, modifications, keep=given)
+    request = _with_new_body(request, modifications, headers, placeholders, keep=given)
     if removed:
         request = request.without_headers(removed)
     return Draft(url, request.with_headers(headers) if headers else request, frozenset(given))
@@ -295,15 +304,54 @@ def _body_text(body: object) -> str:
 
 
 def _with_new_body(
-    request: RequestText, modifications: dict[str, Any], *, keep: Iterable[str]
+    request: RequestText,
+    modifications: dict[str, Any],
+    headers: dict[str, str],
+    placeholders: re.Pattern[str] | None,
+    *,
+    keep: Iterable[str],
 ) -> RequestText:
     if "body" in modifications:
         request = _with_body(request, _body_text(modifications["body"]), keep=keep)
+    old = body = request.content
+    if form := modifications.get("form"):
+        recorded = list(filter(None, map(_header, request.lines)))
+        if "body" not in modifications:
+            _check_unpacked(_values(recorded, "content-encoding"))
+        types = _values(recorded, "content-type")
+        # Another type for a body that is there already would not make a form of it.
+        open_to_types = "body" in modifications or not body or not types
+        types += _values(headers.items(), "content-type") if open_to_types else []
+        _check_form(body, types, open_to_types=open_to_types)
+        body = _with_fields(body, form, placeholders)
     if "json" in modifications or "json_remove" in modifications:
-        body = _with_json(request.content, modifications)
-        if body != request.content:
-            request = _with_body(request, body, keep=keep)
-    return request
+        body = _with_json(body, modifications)
+    return request if body == old else _with_body(request, body, keep=keep)
+
+
+def _values(headers: Iterable[tuple[str, str]], name: str) -> list[str]:
+    return [value for key, value in headers if key.lower() == name]
+
+
+def _check_unpacked(encodings: list[str]) -> None:
+    if packed := [one for one in encodings if one.lower() not in {"", "identity"}]:
+        raise ProxyError(
+            f"The body is compressed ({printable(', '.join(packed))}), so form cannot change it. "
+            "Give a whole new body"
+        )
+
+
+def _check_form(body: str, types: list[str], *, open_to_types: bool) -> None:
+    """Fields that are added to any other body would only spoil it."""
+    if body.lstrip().startswith("{"):  # curl calls JSON a form if it is not told otherwise
+        raise ProxyError("The body is JSON, so form cannot change it. Use json instead")
+    if not any(_FORM in one.lower() for one in types):
+        found = printable(", ".join(types)) or "missing"
+        way = ", or set the Content-Type in headers too" if open_to_types else ""
+        raise ProxyError(
+            f"form needs a body with the Content-Type {_FORM}, and here it is {found}. Use json or "
+            f"body instead{way}"
+        )
 
 
 def _with_json(body: str, modifications: dict[str, Any]) -> str:
@@ -355,41 +403,71 @@ def _path(url: str) -> str:
 
 
 def _with_params(url: str, changes: dict[str, Any], placeholders: re.Pattern[str] | None) -> str:
-    """Set the changed parameters in place; every other one stays as it was written.
-
-    A list of values gives the parameter once for each, and None removes it.
-    """
     address, mark, query = url.partition("?")
     # A recorded address can hold a fragment. It stays, behind the parameters.
     before, sharp, fragment = (query if mark else address).partition("#")
     address, query = (address, before) if mark else (before, "")
-    left: dict[str, Any] = {name: [] if value is None else value for name, value in changes.items()}
-    parts: list[str] = []
-    for part in query.split("&") if query else []:
-        name = unquote_plus(part.partition("=")[0])
-        if name not in changes:
-            parts.append(part)
-        elif name in left:
-            parts += filter(None, [urlencode({name: left.pop(name)}, doseq=True)])
-    query = "&".join([*parts, *filter(None, [urlencode(left, doseq=True)])])
-    # A placeholder has to survive the encoding: it is filled in, and its value encoded,
-    # right before the request is sent.
-    if placeholders:
-        for value in changes.values():
-            for placeholder in placeholders.finditer(str(value)):
-                query = query.replace(quote_plus(placeholder.group(0)), placeholder.group(0))
+    query = _with_fields(query, changes, placeholders)
     return (f"{address}?{query}" if query else address) + sharp + fragment
 
 
+def _with_fields(text: str, changes: dict[str, Any], placeholders: re.Pattern[str] | None) -> str:
+    """Set the changed fields of a query or a form in place; every other one stays as it was
+    written.
+
+    A list of values gives the field once for each, and None removes it.
+    """
+    if not isinstance(changes, dict):
+        raise ProxyError(_FIELDS_WANTED)
+    left = {_plain(k): _fields(_plain(k), v, placeholders) for k, v in changes.items()}
+    changed = set(left)
+    parts: list[str] = []
+    for part in text.split("&") if text else []:
+        name = unquote_plus(part.partition("=")[0])
+        parts += left.pop(name, []) if name in changed else [part]
+    return "&".join([*parts, *chain.from_iterable(left.values())])
+
+
+def _fields(name: str, value: object, placeholders: re.Pattern[str] | None) -> list[str]:
+    values: Iterable[object] = [] if value is None else [value]
+    if isinstance(value, Collection) and not isinstance(value, str | bytes | dict):
+        values = value
+    for one in values:
+        if one is None or (isinstance(one, Collection) and not isinstance(one, str | bytes)):
+            raise ProxyError(_FIELDS_WANTED)
+    return [f"{_quoted(name, placeholders)}={_quoted(_plain(one), placeholders)}" for one in values]
+
+
+def _plain(value: object) -> str:
+    """The text that urlencode takes for a value, but true and false as JSON writes them."""
+    if isinstance(value, bytes):
+        return _decoded(value)
+    if isinstance(value, str):
+        return str.__str__(value)  # the text of an enum, not its name
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def _quoted(text: str, placeholders: re.Pattern[str] | None) -> str:
+    """The text, encoded. A placeholder in it has to survive that: it is filled in, and what
+    replaces it encoded, right before the request is sent.
+    """
+    done, at = "", 0
+    for found in placeholders.finditer(text) if placeholders else ():
+        done += quote_plus(_encoded(text[at : found.start()])) + found[0]
+        at = found.end()
+    return done + quote_plus(_encoded(text[at:]))
+
+
 def _with_cookies(header: str, changes: dict[str, Any]) -> str:
+    changed = {str(name) for name in changes}
     left = {str(name): str(value) for name, value in changes.items() if value is not None}
-    removed = {str(name) for name, value in changes.items() if value is None}
     parts: list[str] = []
     for part in filter(None, (part.strip() for part in header.split(";"))):
         name = part.partition("=")[0].strip()
-        if name in removed:
-            continue
-        parts.append(f"{name}={left.pop(name)}" if name in left else part)
+        if name not in changed:
+            parts.append(part)
+        elif name in left:  # a second cookie of this name would bring the old value back
+            parts.append(f"{name}={left.pop(name)}")
     return "; ".join([*parts, *(f"{name}={value}" for name, value in left.items())])
 
 
@@ -399,7 +477,7 @@ def _with_cookies(header: str, changes: dict[str, Any]) -> str:
 @dataclass(frozen=True)
 class ResponseText:
     status: int
-    headers: dict[str, str]
+    headers: dict[str, str]  # of a name that is there more than once, each value on a line
     body: bytes
 
 
@@ -412,7 +490,12 @@ def parse_response(raw: bytes | None) -> ResponseText | None:
     parts = first.split()
     if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
         return None
-    return ResponseText(int(parts[1]), dict(filter(None, map(_header, lines))), body)
+    spelled: dict[str, str] = {}
+    values: dict[str, list[str]] = {}
+    for name, value in filter(None, map(_header, lines)):
+        values.setdefault(spelled.setdefault(name.lower(), name), []).append(value)
+    headers = {name: "\n".join(found) for name, found in values.items()}
+    return ResponseText(int(parts[1]), headers, body)
 
 
 def response_summary(
@@ -421,7 +504,8 @@ def response_summary(
     """A response to show, from ``.response_raw``: a dictionary with its status, headers,
     length and the beginning of its body.
 
-    ``mask`` takes secrets out of the body.
+    A header that is there more than once, such as Set-Cookie, has each value on a line of its
+    own. ``mask`` takes secrets out of the body.
     """
     response = parse_response(raw)
     if response is None:

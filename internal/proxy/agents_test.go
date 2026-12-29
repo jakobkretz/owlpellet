@@ -94,7 +94,10 @@ func TestAWebSocketMessageHasAnAgent(t *testing.T) {
 	c := r.dial()
 	fmt.Fprintf(c, "GET http://%s/ws HTTP/1.1\r\nHost: x\r\n%sUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", address, login("chat:x"))
 	_, _ = io.ReadAll(c)
-	r.entries(2)
+	found := r.entries(2)
+	if opened, said := found[0], found[1]; opened.status != 101 || opened.path != "/ws" || opened.note != "" || said.protocol != "websocket" || string(said.answer) != "hi" || said.note != "" {
+		t.Errorf("%+v", found)
+	}
 	var n int
 	if err := r.out.db.QueryRow("SELECT count(*) FROM origins WHERE agent = 'chat'").Scan(&n); err != nil || n != 2 {
 		t.Errorf("%d entries of the agent, %v", n, err)

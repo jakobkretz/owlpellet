@@ -86,6 +86,10 @@ def _entries(count: int, seed: int = 1) -> list[Recording]:
         if n % 50 == 49:
             body = b"x" * (2 << 20) + b"needle"
         status = chosen.choice((200, 404, None))
+        method = chosen.choice(("GET", "POST"))
+        raw = f"GET {path}?n={n} HTTP/1.1\r\nCookie: s={n}\r\n\r\n".encode() + body
+        if n % 10 == 7:  # an interim answer has no request
+            status, method, raw = 103, "", b""
         found.append(
             Recording(
                 created_at=1767225600.0 + chosen.randrange(100),
@@ -93,10 +97,10 @@ def _entries(count: int, seed: int = 1) -> list[Recording]:
                 host=chosen.choice(HOSTS),
                 port=chosen.choice((80, 443)),
                 is_tls=False,
-                method=chosen.choice(("GET", "POST")),
+                method=method,
                 path=path,
                 query=f"n={n}",
-                raw=f"GET {path}?n={n} HTTP/1.1\r\nCookie: s={n}\r\n\r\n".encode() + body,
+                raw=raw,
                 answer=None if status is None else Answer(status, b"HTTP/1.1\r\n\r\n" + body, 1.0),
                 protocol=chosen.choice(("http1", "http2", "websocket")),
             )
@@ -266,8 +270,8 @@ def test_the_index_continues_where_it_stopped(stores: tuple[HistoryStore, Histor
     with closing(sqlite3.connect(indexed._index_file)) as raw:
         assert raw.execute("SELECT indexed FROM state").fetchall() == [(60,)]
         hits = raw.execute("SELECT sum(hits) FROM endpoints").fetchone()[0]
-    http = "-protocol=websocket"
-    assert hits == indexed.list_requests(filter_=http).total
+    requests = "-protocol=websocket -status=103"
+    assert hits == indexed.list_requests(filter_=requests).total
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such rights")

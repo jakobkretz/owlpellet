@@ -143,7 +143,7 @@ _TOKEN = re.compile(
         (?P<open>\()
       | (?P<close>\))
       | (?P<minus>-)(?=[^\s-])
-      | (?:(?P<field>[A-Za-z_][\w.]*)(?P<operator>>=|<=|!=|[:=~<>]))?
+      | (?:(?P<field>[A-Za-z_][\w.-]*)(?P<operator>>=|<=|!=|[:=~<>]))?
         (?:"(?P<quoted>(?:[^"\\]|\\.)*)"|(?P<plain>[^\s()"]+))
         (?=[\s)]|$)
     )""",

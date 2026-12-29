@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -22,6 +25,9 @@ type Options struct {
 // MaxFirstID leaves room for more entries than any history has, in the 18 digits that the
 // Python side reads.
 const MaxFirstID = 1e17
+
+// endTime is how long the end waits for a history that cannot be written.
+var endTime = 10 * time.Second
 
 // Run passes traffic on until ctx ends, and then records what is still open.
 func Run(ctx context.Context, options Options) error {
@@ -49,9 +55,46 @@ func Run(ctx context.Context, options Options) error {
 	p := newProxy(ca, out, at.Port)
 	p.upstream = options.Upstream
 	accept(l, p)
-	out.close(10 * time.Second)
-	return nil
+	defer p.children.Range(func(c, _ any) bool { c.(*child).Close(); return true }) // they would go on alone
+	return out.close(endTime)
 }
+
+// UntilStopped is done when someone ends the program. Closing the terminal ends it too, unless
+// it was started to go on, as with nohup. From release on, a signal ends it as usual. release
+// returns the one that came before.
+func UntilStopped() (stopped context.Context, release func() os.Signal) {
+	signals := []os.Signal{syscall.SIGTERM, syscall.SIGINT}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	stopped, stop := context.WithCancel(context.Background())
+	arrived, read := make(chan os.Signal, 1), make(chan struct{})
+	var came os.Signal
+	signal.Notify(arrived, signals...)
+	go func() {
+		defer close(read)
+		select {
+		case came = <-arrived:
+			stop()
+		case <-stopped.Done():
+		}
+	}()
+	return stopped, func() os.Signal {
+		signal.Stop(arrived)
+		stop()
+		<-read
+		select {
+		case came = <-arrived:
+		default:
+		}
+		return came
+	}
+}
+
+// stoppedBy is the signal that ended a handshake.
+type stoppedBy struct{ os.Signal }
+
+func (stoppedBy) Error() string { return "stopped within the handshake" }
 
 func accept(l net.Listener, p *proxy) {
 	for {

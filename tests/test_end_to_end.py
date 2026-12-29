@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 import re
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -37,6 +38,10 @@ class _Shop(BaseHTTPRequestHandler):
         sent = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         said = {"path": self.path, "body": sent, "user": self.headers.get("X-User", "")}
         body = json.dumps(said).encode()
+        if self.path == "/early":
+            self.send_response_only(103)
+            self.send_header("Link", "</style.css>; rel=preload")
+            self.end_headers()
         self.send_response(404 if self.path.startswith("/nothing") else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -44,6 +49,13 @@ class _Shop(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     do_POST = do_PUT = do_GET  # noqa: N815
+
+    def handle_expect_100(self) -> bool:
+        self.send_response(401)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        self.rfile.read(int(self.headers["Content-Length"]))
+        return False
 
     def log_message(self, *_: Any) -> None:
         pass
@@ -144,11 +156,13 @@ def test_browse_find_change_and_send_again(proxy: Running, shop: int) -> None:
 
 
 def test_a_request_again_with_another_method_and_no_login(proxy: Running, shop: int) -> None:
-    _browse(proxy, shop, "/api/orders?id=1", "X-User: alice\r\nCookie: sid=1\r\n", body="a=1")
+    form = "Content-Type: application/x-www-form-urlencoded\r\n"
+    login = "X-User: alice\r\nCookie: sid=1\r\n"
+    _browse(proxy, shop, "/api/orders?id=1", login + form, body="a=1&b=2")
     _recorded(1)
     changes = {"method": "PUT", "headers": {"X-User": None}, "cookies": {"sid": None}}
-    replay = owlpellet.repeat_request(1, changes)
-    assert _body(replay)["body"] == "a=1"
+    replay = owlpellet.repeat_request(1, {**changes, "form": {"a": "x&y"}})
+    assert _body(replay)["body"] == "a=x%26y&b=2"
     assert _body(replay)["user"] != "alice"
     (row,) = owlpellet.list_requests("source=replay method=PUT").rows
     raw = owlpellet.view_request(row.request.id).request_raw or b""
@@ -176,6 +190,9 @@ def test_sitemap_and_scopes(proxy: Running, shop: int) -> None:
         "update", scope_id=made.id, scope_name="b", allowlist=["b.*"], denylist=["c.*"]
     )
     assert (changed.name, changed.allowlist, changed.denylist) == ("b", ["b.*"], ["c.*"])
+    wrong: Any = "Update"
+    with pytest.raises(owlpellet.ProxyError, match="get, list, create, update, delete"):
+        owlpellet.scope_rules(wrong, scope_id=made.id, scope_name="b")
     assert owlpellet.scope_rules("get", scope_id=made.id) == changed
     assert owlpellet.scope_rules("list") == [changed]
     owlpellet.scope_rules("delete", scope_id=made.id)
@@ -194,6 +211,10 @@ def test_a_dead_target_is_no_answer(proxy: Running) -> None:
     replay = owlpellet.repeat_request(row.request.id)
     assert not replay.ok
     assert "refused" in (replay.error or "")
+    _browse(proxy, dead, "/", body="a=1")  # nobody has read this body
+    _recorded(3)
+    with pytest.raises(owlpellet.ProxyError, match="not complete"):
+        owlpellet.repeat_request(3)
 
 
 def test_exactly_these_bytes_are_sent(proxy: Running, shop: int) -> None:
@@ -305,6 +326,52 @@ def test_a_request_recorded_in_part_is_not_repeated(proxy: Running, shop: int) -
         owlpellet.repeat_request(1)
     assert owlpellet.repeat_request(1, {"body": "short"}).ok
 
+    half = f"POST http://127.0.0.1:{shop}/ HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nhalf"
+    _through(proxy, half.encode())
+    _recorded(3)
+    with pytest.raises(owlpellet.ProxyError, match="not complete"):
+        owlpellet.repeat_request(3)
+
+    # With a new body, the half of a header would be sent as if it were all of it.
+    head = f"POST http://127.0.0.1:{shop}/ HTTP/1.1\r\nHost: x\r\nAuthorization: Bea"
+    _through(proxy, head.encode())
+    _recorded(4)
+    for changes in ({}, {"body": "new"}):
+        with pytest.raises(owlpellet.ProxyError, match="ends within its headers"):
+            owlpellet.repeat_request(4, changes)
+
+
+def test_a_body_that_came_after_its_refusal_is_no_request(proxy: Running, shop: int) -> None:
+    """Go sends it all the same. With an empty line in it, it can look like a whole request."""
+    body = b"--x\r\nA: b\r\n\r\nc"
+    head = f"POST http://127.0.0.1:{shop}/upload HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n"
+    with socket.create_connection(("127.0.0.1", proxy.port), timeout=20) as client:
+        client.sendall(f"{head}Content-Length: {len(body)}\r\n\r\n".encode())
+        assert client.recv(999).startswith(b"HTTP/1.1 401 ")
+        client.sendall(body)
+    _recorded(2)
+    late, refused = (row.request.id for row in owlpellet.list_requests().rows)
+    assert owlpellet.view_request(late).request_raw == body
+    for changes in ({}, {"body": "new"}):
+        with pytest.raises(owlpellet.ProxyError, match="has no request: the body of a request"):
+            owlpellet.repeat_request(late, changes)
+    with pytest.raises(owlpellet.ProxyError, match="not complete"):
+        owlpellet.repeat_request(refused)
+
+
+def test_an_interim_answer_is_not_in_the_way(proxy: Running, shop: int) -> None:
+    _browse(proxy, shop, "/early")
+    _recorded(2)
+    newest, interim = (row.request.id for row in owlpellet.list_requests().rows)
+    assert [row.request.id for row in owlpellet.list_requests("method=GET").rows] == [newest]
+    replay = owlpellet.repeat_request(newest)
+    assert _body(replay)["path"] == "/early"
+    assert replay.note == "the target sent an interim answer first, see the history entry 4"
+    seen = owlpellet.view_request(interim)
+    assert (seen.response_raw or b"").startswith(b"HTTP/1.1 103 ")
+    with pytest.raises(owlpellet.ProxyError, match="has no request: an interim answer, the real"):
+        owlpellet.repeat_request(interim)
+
 
 def test_a_restarted_proxy_continues_the_history(
     tmp_path: Path, program: Path, shop: int, monkeypatch: pytest.MonkeyPatch
@@ -318,6 +385,30 @@ def test_a_restarted_proxy_continues_the_history(
         _recorded(2)
     paths = [row.request.path for row in owlpellet.list_requests(sort_order="asc").rows]
     assert paths == ["/one", "/two"]
+
+
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGHUP])
+def test_what_is_open_when_the_proxy_ends_is_recorded(
+    tmp_path: Path, program: Path, monkeypatch: pytest.MonkeyPatch, stop: signal.Signals
+) -> None:
+    if signal.getsignal(stop) == signal.SIG_IGN:
+        pytest.skip("nohup runs these tests, and so the proxy goes on, too")
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        with running_proxy(tmp_path, program) as proxy:
+            _use(monkeypatch, proxy)
+            client = socket.create_connection(("127.0.0.1", proxy.port))
+            address = f"http://127.0.0.1:{silent.getsockname()[1]}/open"
+            client.sendall(f"POST {address} HTTP/1.1\r\nContent-Length: 9\r\n\r\nhalf".encode())
+            target, _ = silent.accept()
+            assert target.recv(100).startswith(b"POST /open ")
+            proxy.process.send_signal(stop)
+            assert proxy.process.wait(20) == 0
+        with client, target:
+            assert owlpellet.list_requests("path=/open -status:*").total == 1
+    note = "the proxy stopped before the exchange ended; the request is not complete"
+    assert owlpellet.view_request(1).note == note
+    with pytest.raises(owlpellet.ProxyError, match="not complete"):
+        owlpellet.repeat_request(1)
 
 
 def test_ids_begin_where_they_are_told_to_and_never_go_back(
@@ -402,6 +493,37 @@ def test_a_sender_that_fails_is_no_answer(
         owlpellet.send_request(b"GET /", host="a", port=80, is_tls=False)
 
 
+def test_a_stopped_send_says_what_happened_and_ends_by_the_signal(
+    proxy: Running, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With another end, a loop of the shell that runs it would go on."""
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        command = [proxy.environment["OWLPELLET_PROXY"], "send", "-history", str(proxy.history)]
+        command += ["-target", f"127.0.0.1:{silent.getsockname()[1]}"]
+        with subprocess.Popen(  # noqa: S603
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        ) as sender:
+            assert sender.stdin is not None
+            assert sender.stdout is not None
+            sender.stdin.write(b"GET /open HTTP/1.1\r\n\r\n")
+            sender.stdin.close()
+            target, _ = silent.accept()
+            assert target.recv(100)
+            sender.send_signal(signal.SIGTERM)
+            said = sender.stdout.read()
+        target.close()
+    assert sender.returncode == -signal.SIGTERM
+
+    stopped = tmp_path / "sender"
+    stopped.write_text(f"#!/bin/sh\necho '{said.decode().strip()}'\nkill -TERM $$\n")
+    stopped.chmod(0o700)
+    monkeypatch.setenv("OWLPELLET_PROXY", str(stopped))
+    outcome = owlpellet.send_request(b"GET /", host="a", port=80, is_tls=False)
+    assert not outcome.ok
+    assert (outcome.error or "").startswith("stopped before the answer was complete")
+    assert owlpellet.view_request(outcome.request_id or "").request.path == "/open"
+
+
 def test_nothing_is_sent_to_the_proxy_itself(proxy: Running) -> None:
     raw = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
     sent = owlpellet.send_request(raw, host="127.0.0.1", port=proxy.port, is_tls=False)
@@ -475,6 +597,7 @@ def test_a_wrong_call_does_not_end_the_service(
     assert "no call record" in ask(serve, "record")["error"]
     assert "sort_by is one of" in ask(serve, "list_requests", sort_by="status")["error"]
     assert "TypeError" in ask(serve, "list_requests", wrong=1)["error"]
+    assert "AttributeError" in ask(serve, "list_requests", filter_=["a"])["error"]
     assert "KeyError" in ask(serve, "replay")["error"]
     assert ask(serve, "list_requests")["result"]["total"] == 0
 

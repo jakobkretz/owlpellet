@@ -28,12 +28,12 @@ The host and the sandbox have to use the same version. Both parts come from one 
 
 ```bash
 # On the host
-pip install "owlpellet @ git+https://github.com/jakobkretz/owlpellet.git@v0.4.1"
+pip install "owlpellet @ git+https://github.com/jakobkretz/owlpellet.git@v0.5.0"
 ```
 
 ```dockerfile
 # In the image: the proxy and the Python package out of the same Go module
-ARG OWLPELLET_VERSION=v0.4.1
+ARG OWLPELLET_VERSION=v0.5.0
 RUN mkdir -p /python \
  && go install "github.com/jakobkretz/owlpellet/cmd/owlpellet@$OWLPELLET_VERSION" \
  && cp -r "$(go env GOMODCACHE)/github.com/jakobkretz/owlpellet@$OWLPELLET_VERSION/python/owlpellet" /python/
@@ -140,7 +140,7 @@ def repeat(request_id, modifications, agent=None):
 - A `Host` header can name another host than the target, and a request can have several. `draft.request.headers` shows only the last one, while HTTP/2 sends the first as its authority. Look at all of them in `draft.request.lines`, and decide whether you allow that.
 - Headers can change what a request does, for example `X-HTTP-Method-Override: DELETE`. Give them to your check too.
 - A recorded request carries its cookies and tokens along when `url` names another host. Ask before that happens.
-- If the agent must not see secrets, let it write placeholders and fill them in with `draft.filled(...)` after the check. Pass the pattern of the placeholders to `modified(..., placeholders=...)`, and mask the answer with `response_summary(raw, mask=...)`. That masks the body only: mask the headers yourself, and also what `view_request` and the search return.
+- If the agent must not see secrets, let it write placeholders and fill them in with `draft.filled(...)` after the check. Pass the pattern of the placeholders to `modified(..., placeholders=...)`: then they stay as they are in `params` and `form`, and you encode the value when you fill it in. A target can write such a placeholder into a link, a cookie or a form, to get the secret, so fill in nothing when `recorded.request_raw` already holds one. Mask the answer with `response_summary(raw, mask=...)`. That masks the body only: mask the headers yourself, and also what `view_request` and the search return.
 - When no answer came, the outcome has `ok` False and says why. `ProxyError` means that the call was refused or the sender failed.
 
 Scripts that import owlpellet, or that use `curl`, do not pass this check. Only the network can hold them: let the sandbox reach nothing but the permitted targets.
@@ -240,13 +240,14 @@ SAMPLES = {
     "params": {"id": "2"},
     "headers": {"Authorization": None, "X-New": "1"},
     "body": "a=2",
+    "form": {"role": "admin"},
     "json": {"role": "admin"},
     "json_remove": ["role"],
     "cookies": {"sid": None},
 }
-RAW = (
-    b"POST /a?id=1 HTTP/1.1\r\nHost: shop.test\r\nAuthorization: x\r\n"
-    b'Cookie: sid=1\r\nContent-Length: 15\r\n\r\n{"role":"user"}'
+HEAD = (
+    b"POST /a?id=1 HTTP/1.1\r\nHost: shop.test\r\nAuthorization: x\r\nCookie: sid=1\r\n"
+    b"Content-Type: application/x-www-form-urlencoded\r\n\r\n"
 )
 INFO = RequestInfo(
     "1", "shop.test", 443, "POST", "/a", "id=1", is_tls=True, created_at=datetime.now(UTC)
@@ -259,7 +260,8 @@ def test_every_modification_was_decided_on():
 
 @pytest.mark.parametrize(("name", "change"), SAMPLES.items())
 def test_the_check_sees_what_is_sent(name, change):
-    draft = modified(INFO, RAW, {name: change})
+    body = b"role=user" if name == "form" else b'{"role":"user"}'
+    draft = modified(INFO, HEAD + body, {name: change})
     sent = parse_request(draft.request.encode())
     assert sent == draft.request
     assert sent.headers["Host"] == draft.target.host

@@ -34,9 +34,14 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - An HTTP/2 request is written like HTTP/1, with its `:authority` as the first `host` line. If the client also sent a `host` field with another value, both lines are there, and a repeat sends both.
 - Requests sent again, from Python or with `owlpellet send`. They have the source `replay`.
 - Each WebSocket message as an entry of its own, with the protocol `websocket`.
-- Bodies up to 10 MiB each. A longer body is cut in the record, and the entry's `note` says so. Response bodies are stored unpacked (gzip, deflate, br and zstd), and the unpacked body is cut at 10 MiB too.
+- Bodies up to 10 MiB each. A longer body is cut in the record, and the entry's `note` says so. Response bodies are stored without the framing of chunks and unpacked (gzip, deflate, br and zstd), and the unpacked body is cut at 10 MiB too. A body that cannot be unpacked completely is stored as far as it could be, and the `note` says so.
+- A request that the target makes up itself, with HTTP/2 server push, is recorded only if the client accepts such requests. The `note` says so, and the entry has no agent.
+- Clients do not agree on where some answers end, for example an answer with two lengths. In the history, such an answer ends at the latest where the client sends its next request, and the `note` says that its end is not clear. If that request is for another target, the connection to the first one is closed. What the target sends after such an answer has an entry of its own.
+- The interim answers to a request, such as `103 Early Hints`, get an entry of their own with a `note`, because curl can show them and Python takes one for the answer. This entry has a path, but no method and no request: these are in the entry of the real answer. If no real answer follows, the interim ones are recorded as the answer. With HTTP/1.1 that is also so when the client sends its next request before the real answer. For a client that sends requests without waiting for the answers, the entries after it can then be off by one. The first plain `100 Continue` is not recorded.
+- With `Expect: 100-continue`, a client asks before it sends the body. If the target refuses, the entry holds the request without the body, and its `note` says so. Some clients send the body all the same, such as those written in Go. Then the body has an entry of its own with a `note`, with a path and without a method.
 - An entry is written when its exchange ends. A request that is still waiting, or a long stream, is not in the history until it has ended.
-- If the history cannot be written, for example because the disk is full, entries are lost and a line is written to the log (standard error).
+- When the proxy is ended with Ctrl-C or SIGTERM, or its terminal is closed, it first writes everything, also what is still open. After `kill -9`, what was open is missing, and under full load also up to about 2,500 of the newest entries. A power failure can cost the newest entries, too. The file itself stays intact.
+- If the history cannot be written, for example because the disk is full, the proxy refuses new connections with status 502 and the reason, and writes a line to the log (standard error). What is under way waits until there is room again, so nothing is lost. If the proxy is ended before that, it exits with status 1 and the last entries are missing.
 
 ## Several agents
 
@@ -58,19 +63,21 @@ curl -x http://scanner-1:x@127.0.0.1:48080 --cacert ~/.owlpellet/ca.crt "https:/
 
 owlpellet never deletes anything, and the history has no limit in size. Use one history for each test, with `-history` or `OWLPELLET_HISTORY`. To delete it, end the proxy, the index and all programs that read the history. Then delete the whole set of files: `history.db`, `history-index.db`, and those with `-wal` and `-shm` at the end. Without the last ones, passwords and tokens can stay behind.
 
+When answers arrive faster than they can be stored, they wait in memory. The proxy can then use several hundred megabytes, and more with many connections. New entries go into `history.db-wal` first. When searches follow each other without a pause during a fast scan, it can grow to several hundred megabytes. With the traffic after that it shrinks to 64 MB, and it is gone when all programs have closed the history.
+
 ## Limits
 
 - HTTP/3 (QUIC) is not supported. The proxy takes TCP connections only.
 - The proxy does not check the certificate of a target, so targets with bad certificates work.
 - Client certificates are not passed through the proxy.
 - HTTP/2 without TLS works only inside a CONNECT tunnel. A plain request that starts with the HTTP/2 preface is refused with `400`.
-- A request whose request line says HTTP/2 is sent to a target that does not speak HTTP/2 as HTTP/1.1. Only the version word changes. The `note` says so.
+- Over TLS, a request whose request line says HTTP/2 is sent as HTTP/1.1 to a target that does not speak HTTP/2. Only the version word changes, and the `note` says so. Without TLS it is always sent as HTTP/2. To repeat it with an `http://` address, change its first line and use `send_request`.
 - A line that HTTP/2 cannot carry, such as a header line without a colon, is not sent over HTTP/2, and the `note` names it.
 - Headers that HTTP/2 forbids (`connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`) are sent when a request goes over HTTP/2, so a test can see what the target does with them.
 - If the target answers before it has taken the whole request or body, the `note` says how many bytes were sent.
-- A request whose body was cut in the record is not sent again, unless `modifications` holds a new `body`. A recorded WebSocket message cannot be repeated.
-- A repeated request (`repeat_request` or `owlpellet send`) that gets no answer within 30 seconds ends with an error that says so. The proxy itself has no such limit.
-- For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` and `Proxy-Authorization` header. Nothing else changes.
+- A request that is not complete in the record is not sent again, unless `modifications` holds a new `body`. That is so when its body was too long, when the exchange ended before all of it was sent, for example because the client or the target closed the connection, and when a client had a body for a target that could not be reached. The `note` says so. A request that ends within its headers, a recorded WebSocket message and an entry without a request, such as an interim answer, cannot be repeated.
+- A repeated request (`repeat_request` or `owlpellet send`) that gets no answer within 30 seconds ends with an error that says so. The proxy itself has no such limit. If `owlpellet send` is ended while it waits for the answer, for example with Ctrl-C, the entry says so. If it is ended while it still connects, nothing was sent, and there may be no entry. If the history cannot be written, it says so and ends with status 1.
+- For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` and `Proxy-Authorization` header, and empty lines before the request. Nothing else changes.
 - owlpellet asks for no user name or password. If the address of the proxy has them, as in `http://name:password@127.0.0.1:48080`, they are not passed to the target, and only the name is recorded, see [Several agents](#several-agents). One exception: after a request whose end is not clear, or a head that comes in pieces with long pauses, what follows is passed on and recorded as it is, and its agent can be wrong. To send `Proxy-Authorization` to a target on purpose, use `send_request`.
 - owlpellet has no list of allowed targets. It sends to whatever it is asked to.
 
@@ -194,7 +201,7 @@ for row in list_requests("host=shop.test method=POST", first=20).rows:
 | `view_request(request_id)` | An exchange with `request`, `request_raw`, `response_raw` and `note` (the raw parts are `bytes`) |
 | `repeat_request(request_id, modifications, *, agent)` | The outcome with `ok`, `request_id`, `error`, `elapsed_ms`, `response_raw` and `note` |
 | `send_request(raw, *, host, port, is_tls, agent, repeats)` | The outcome of sending exactly these bytes |
-| `response_summary(raw)` | Status, headers, length and the first 8192 characters of the body |
+| `response_summary(raw)` | Status, headers, length and the first 8192 characters of the body. A header that is there more than once, such as `Set-Cookie`, has each value on a line of its own |
 | `list_sitemap(parent_id, *, scope_id, depth, page)` | A dictionary with hosts, or with what lies below `parent_id` |
 | `view_sitemap_entry(entry_id)` | A dictionary with the newest requests and the names of the parameters |
 | `scope_rules(action, *, allowlist, denylist, scope_id, scope_name)` | A named filter, all of them, or `None` for a delete |
@@ -215,15 +222,16 @@ The environment says where things are. The proxy itself does not read these vari
 
 ### `repeat_request`
 
-`modifications` can have `method`, `url`, `params` (query keys to add, change or remove), `headers`, `body`, `json`, `json_remove` and `cookies`. Each one replaces only what it names.
+`modifications` can have `method`, `url`, `params`, `headers`, `body`, `form`, `json`, `json_remove` and `cookies`. Each one replaces only what it names.
 
 - Everything that is not named is sent unchanged, including odd headers, line endings and encodings.
-- `None` as a value in `params`, `headers` or `cookies` removes that entry. This sends a request without its login: `{"headers": {"Authorization": None}, "cookies": {"session": None}}`.
+- `params` adds, changes or removes parameters in the address, and only there. A field of a form is in the body: change it with `form`, as in `{"form": {"id": 2, "user[name]": "eve"}}`. Every other byte of the body stays. `form` needs a body with the type `application/x-www-form-urlencoded` and gives an error for any other, for example `multipart/form-data`. Give a whole new `body` then.
+- `None` as a value in `params`, `form`, `headers` or `cookies` removes that entry. This sends a request without its login: `{"headers": {"Authorization": None}, "cookies": {"session": None}}`.
 - Another `method` leaves the body and its headers as they are. To turn a POST into a GET without a body, use `{"method": "GET", "body": ""}`.
-- A list as a value in `params` gives the parameter once for each entry. `body` is text or `bytes`.
+- A list as a value in `params` or `form` gives the name once for each entry, and `True` is written as `true`. `body` is text or `bytes`.
 - `json` sets single values in a JSON body and leaves every other byte of it alone: `{"json": {"user.id": 2, "items.0.price": 1}}`. Lists count from 0, and the next free number adds an entry. An object gets what it does not have yet. Here `None` is the value `null`; to remove something, name it in `json_remove`: `["user.role"]`.
 - A path with dots in a key is written as a JSON pointer: `/user.name/id`. If a key is there twice, both are changed.
-- A body that is compressed or no JSON gives an error. Give a whole new `body` then. With `body` and `json` together, `json` changes the new body.
+- `json` gives an error when the body is no JSON, and `form` and `json` do when it is compressed. Give a whole new `body` then. With `body` and `form` or `json` together, the new body is changed.
 - Changed `cookies` go into one `Cookie` header, also when the recorded request had several.
 - A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding` or removes `Content-Length`, for example to test for request smuggling. An empty body gets `Content-Length: 0` with POST, PUT and PATCH, because some servers answer 411 without it, and no length with other methods.
 - A new host in `url` also sets `Host`, unless `headers` gives or removes it.
