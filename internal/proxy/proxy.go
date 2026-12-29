@@ -143,7 +143,7 @@ func (p *proxy) serve(c *net.TCPConn) {
 	agent := ""
 	defer func() {
 		if to != nil {
-			to.close(noteClientLeft)
+			to.end(false, noteClientLeft)
 			_ = c.SetWriteDeadline(time.Now().Add(p.linger))
 			<-to.gone // the end of an answer may still be on its way to a slow client
 		}
@@ -154,8 +154,7 @@ func (p *proxy) serve(c *net.TCPConn) {
 		if err != nil {
 			if to != nil && errors.Is(err, io.EOF) {
 				p.halfClosed(to)
-			} else if errors.Is(err, errTooLong) {
-				to = p.leave(to)
+			} else if errors.Is(err, errTooLong) && p.leave(to) {
 				refuse(c, "431 Request Header Fields Too Large", err.Error())
 			}
 			return
@@ -165,18 +164,22 @@ func (p *proxy) serve(c *net.TCPConn) {
 		}
 		method, target := requestLine(head)
 		if strings.EqualFold(method, "CONNECT") {
-			to = p.leave(to)
-			p.connect(client, agent, target, withoutProxyHeaders(head))
+			if p.leave(to) {
+				p.connect(client, agent, target, withoutProxyHeaders(head))
+			}
 			return
 		}
 		host, port, out, err := addressed(head)
 		if err != nil {
-			to = p.leave(to)
-			refuse(c, "400 Bad Request", err.Error())
+			if p.leave(to) {
+				refuse(c, "400 Bad Request", err.Error())
+			}
 			return
 		}
 		if to == nil || to.s.host != host || to.s.port != port || to.s.agent != agent {
-			to = p.leave(to)
+			if !p.leave(to) {
+				return
+			}
 			if to, err = p.plain(c, agent, host, port); err != nil {
 				p.failed(agent, host, port, false, out, err)
 				refuse(c, "502 Bad Gateway", err.Error())
@@ -382,30 +385,30 @@ func (t *plainTarget) end(targetEnded bool, reason string) bool {
 	return first
 }
 
-func (t *plainTarget) close(reason string) { t.end(false, reason) }
-
 // leave ends the connection to a target after its last answer, so that nothing else is
 // written to the client at the same time. When the client has seen the end of that answer, it
 // takes everything that still comes for the answer of the next target.
-func (p *proxy) leave(to *plainTarget) *plainTarget { //nolint:unparam // the caller has none left
-	if to != nil {
-		if !to.s.clientGoesOn() {
-			to.settle(false)
-		}
-		to.close(noteClientLeft)
-		<-to.gone
+// It is false if the target was the first to end the connection: then the client gets no more
+// answers and asks again over a new one, so what it has sent here must go nowhere.
+func (p *proxy) leave(to *plainTarget) bool {
+	if to == nil {
+		return true
 	}
-	return nil
+	if !to.s.clientGoesOn() {
+		to.settle(complete)
+	}
+	defer func() { <-to.gone }()
+	return to.end(false, noteClientLeft)
 }
 
-// settle waits until every request has its answer, or the connection is no longer HTTP/1.
-// A target that says nothing for long is treated like the second. If the head is enough, it does
-// not wait for the rest of the last answer.
-func (t *plainTarget) settle(headIsEnough bool) (switched bool) {
+// settle waits until the last request is that far, or the connection is no longer HTTP/1. A target
+// that says nothing for long is treated like the second. After an interim answer, only the client
+// can show whether it waits for the real one, so what it sends decides.
+func (t *plainTarget) settle(enough progress) (switched bool) {
 	for {
-		idle, headed, switched := t.s.state()
-		if idle || switched || headIsEnough && headed {
-			return switched
+		seen, switched := t.s.state()
+		if switched || seen >= enough {
+			return switched || seen == onlyInterim
 		}
 		select {
 		case <-t.s.answered:
@@ -435,7 +438,7 @@ func (p *proxy) passBody(client peeked, to *plainTarget, head []byte, whole bool
 			}
 			return false
 		}
-		if idle, _, _ := to.s.state(); idle && !to.ended.Load() && asksForAddress(ready) {
+		if seen, _ := to.s.state(); seen == complete && !to.ended.Load() && asksForAddress(ready) {
 			return true // the target refused the body before it was sent, so this is a new request
 		}
 		n := body.take(ready, func([]byte) {})
@@ -446,7 +449,7 @@ func (p *proxy) passBody(client peeked, to *plainTarget, head []byte, whole bool
 			return false
 		}
 	}
-	if len(values(head, "upgrade")) > 0 && to.settle(true) { // the head says whether the protocol changes
+	if len(values(head, "upgrade")) > 0 && to.settle(onlyInterim) { // the head says whether the protocol changes
 		return p.passRest(client, to)
 	}
 	return true
@@ -491,7 +494,7 @@ func asksForAddress(ready []byte) bool {
 // halfClosed waits for the rest of the answers after the client has stopped sending.
 func (p *proxy) halfClosed(to *plainTarget) {
 	to.s.clientStopped(noteBroken)
-	if idle, _, _ := to.s.state(); idle || to.conn.CloseWrite() != nil {
+	if seen, _ := to.s.state(); seen == complete || to.conn.CloseWrite() != nil {
 		return
 	}
 	to.conn.limit()

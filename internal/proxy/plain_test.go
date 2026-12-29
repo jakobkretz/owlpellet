@@ -109,9 +109,21 @@ func TestRequestsAfterOddOnesReachTheirOwnHost(t *testing.T) {
 // answer of the second one for it.
 func TestNoTargetAnswersForTheNext(t *testing.T) {
 	const twice = "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nContent-Length: 1\r\n\r\na"
-	for _, test := range []struct{ asks, answer string }{
-		{"", twice}, {"Upgrade: h2c\r\n", twice}, {"", "HTTP/1.1 103 Early Hints\r\n\r\n"},
-		{"", "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nX: y\rContent-Length: 1\r\n\r\na"},
+	for _, test := range []struct {
+		asks, answer, note string
+		entries            int
+	}{
+		{"", twice, noteGoesOn, 2}, {"Upgrade: h2c\r\n", twice, noteGoesOn, 2},
+		{"", "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nX: y\rContent-Length: 1\r\n\r\na", noteGoesOn, 2},
+		{"", "HTTP/1.1\x1c200 100\r\nContent-Length: 0\r\n\r\n", noteEnds, 2}, // a 200 for Python
+		// Two answers for curl, and here for Ruby.
+		{"", "HTTP/1.1 100 Continue\r\n\rx\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", noteEnds, 2},
+		{"", "HTTP/1.1 100 Continue\r\n \r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", noteGoesOn, 2},
+		// Python does not wait for the real one, and LWP does not after the second 100.
+		{"", "HTTP/1.1 103 Early Hints\r\n\r\n", noteGoesOn, 2}, {"Upgrade: x\r\n", "HTTP/1.1 103 Early Hints\r\n\r\n", noteGoesOn, 2},
+		{"", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n", noteGoesOn, 2},
+		{"", "HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\n\r\na", noteGoesOn, 3},
+		{"", "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\na", noteGoesOn, 3},
 	} {
 		next := make(chan struct{})
 		a := raw(t, func(c *net.TCPConn) {
@@ -136,11 +148,11 @@ func TestNoTargetAnswersForTheNext(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		close(next)
 		if got := bodies(t, c, 1); got != "b" {
-			t.Errorf("%q: %s", test, got)
+			t.Errorf("%v: %s", test, got)
 		}
 		c.Close()
-		if found := r.entries(2); !strings.Contains(found[0].note, noteGoesOn) || found[1].path != "/2" {
-			t.Errorf("%q: %q, %s", test, found[0].note, found[1].path)
+		if found := r.entries(test.entries); !strings.Contains(found[0].note, test.note) || found[test.entries-1].path != "/2" {
+			t.Errorf("%v: %+v", test, found)
 		}
 	}
 }
@@ -158,6 +170,120 @@ func TestTheNextTargetDoesNotCutAnAnswerWithoutALength(t *testing.T) {
 	fmt.Fprintf(c, "GET http://%s/2 HTTP/1.1\r\nHost: x\r\n\r\n", answering(t, "b"))
 	if rest, _ := io.ReadAll(c); string(rest) != "two" {
 		t.Errorf("%q", rest)
+	}
+}
+
+// A target that closes ends the connection of the client, too. A client that asks for another target
+// at that moment gets no answer and asks again, so that target would get the request twice.
+func TestNothingIsSentForAClientThatGetsNoAnswer(t *testing.T) {
+	for _, next := range []string{"POST http://%s/2 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n", "CONNECT %s HTTP/1.1\r\n\r\n"} {
+		a := raw(t, func(c *net.TCPConn) {
+			_, _ = c.Read(make([]byte, 100))
+			fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+		})
+		asked := make(chan struct{}, 1)
+		b := raw(t, func(*net.TCPConn) { asked <- struct{}{} })
+		r := start(t)
+		c := r.dial()
+		fmt.Fprintf(c, "GET http://%s/1 HTTP/1.1\r\nHost: x\r\n\r\n", a)
+		_, _ = io.ReadAll(c)
+		fmt.Fprintf(c, next, b)
+		select {
+		case <-asked:
+			t.Errorf("%q reached the target", next)
+		case <-time.After(50 * time.Millisecond):
+		}
+		r.entries(1)
+	}
+}
+
+func TestARefusalComesAfterTheAnswerBefore(t *testing.T) {
+	for _, next := range []string{"GET http:// HTTP/1.1\r\n\r\n", "GET http://x/ HTTP/1.1\r\nA: " + strings.Repeat("a", headLimit+1)} {
+		a := raw(t, func(c *net.TCPConn) {
+			_, _ = c.Read(make([]byte, 100))
+			time.Sleep(50 * time.Millisecond)
+			fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+			_, _ = c.Read(make([]byte, 100))
+		})
+		c := start(t).dial()
+		go fmt.Fprintf(c, "GET http://%s/ HTTP/1.1\r\nHost: x\r\n\r\n%s", a, next)
+		if got, _ := io.ReadAll(c); !strings.HasPrefix(string(got), "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\naHTTP/1.1 4") {
+			t.Errorf("%.40q: %q", next, got)
+		}
+	}
+}
+
+// Only the head of the answer says how to read what the client sends next.
+func TestAChangeOfProtocolIsWaitedFor(t *testing.T) {
+	const changed = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"
+	hi := string(message(0x81, true, []byte("hi"))) // not a line, so nobody may wait for the end of one
+	for _, test := range []struct {
+		before string // a request
+		parts  []string
+	}{
+		{"", []string{changed[:20], changed[20:]}},
+		{"", []string{"HTTP/1.1 103 Early Hints\r\n\r\n", changed[:20], changed[20:]}},
+		{"GET http://%s/ HTTP/1.1\r\nHost: x\r\n\r\n", []string{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n", "a" + changed[:20], changed[20:]}},
+	} {
+		address := raw(t, func(c *net.TCPConn) {
+			_, _ = c.Read(make([]byte, 500))
+			for _, part := range test.parts {
+				time.Sleep(20 * time.Millisecond)
+				fmt.Fprint(c, part)
+			}
+			for whole := ""; !strings.HasSuffix(whole, hi); { // the second request can come before it
+				whole += read(t, c, 1)
+			}
+			fmt.Fprint(c, hi)
+		})
+		c := start(t).dial()
+		asks := strings.ReplaceAll(test.before+"GET http://%s/ HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n", "%s", address)
+		fmt.Fprint(c, asks)
+		read(t, c, len(strings.Join(test.parts, "")))
+		fmt.Fprint(c, hi)
+		if got := read(t, c, len(hi)); got != hi {
+			t.Errorf("%q: %q", test, got)
+		}
+	}
+}
+
+// The first target could take what follows for a part of its own protocol.
+func TestARequestBehindAnUpgradeWaitsForTheAnswer(t *testing.T) {
+	a := raw(t, func(c *net.TCPConn) {
+		_, _ = c.Read(make([]byte, 500))
+		time.Sleep(50 * time.Millisecond)
+		fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+		if more, _ := io.ReadAll(c); len(more) > 0 {
+			t.Errorf("the first target also got %q", more)
+		}
+	})
+	c := start(t).dial()
+	fmt.Fprintf(c, "GET http://%s/1 HTTP/1.1\r\nHost: x\r\nUpgrade: x\r\n\r\nGET http://%s/2 HTTP/1.1\r\nHost: x\r\n\r\n", a, answering(t, "b"))
+	if got := bodies(t, c, 2); got != "a b/2" {
+		t.Error(got)
+	}
+}
+
+// A target can answer before it has the whole body, and a body can look like a request.
+func TestABodyAfterTheAnswerIsNoRequest(t *testing.T) {
+	const head, body, ok = "Content-Length: 26\r\n\r\n", "GET http://x/ HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+	got := make(chan string, 1)
+	a := raw(t, func(c *net.TCPConn) {
+		read(t, c, len("POST / HTTP/1.1\r\n"+head))
+		fmt.Fprint(c, ok)
+		got <- read(t, c, len(body))
+	})
+	c := start(t).dial()
+	fmt.Fprintf(c, "POST http://%s/ HTTP/1.1\r\n%s", a, head)
+	read(t, c, len(ok))
+	fmt.Fprint(c, body)
+	select {
+	case found := <-got:
+		if found != body {
+			t.Errorf("%q", found)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("the target did not get the body")
 	}
 }
 

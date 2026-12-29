@@ -287,11 +287,12 @@ func (h *http2) answerFields(stream uint32, fields []hpack.HeaderField, now time
 		}
 		others = append(others, f)
 	}
+	head := insertFields([]byte(fmt.Sprintf("HTTP/2.0 %d \r\n\r\n", status)), others)
 	if status >= 100 && status < 200 {
+		e.before(status, head, true, h.s.begins(now))
 		return
 	}
-	e.status, e.answerStart, e.encoding = status, now, strings.Join(encodings, ",")
-	e.answerHead = insertFields([]byte(fmt.Sprintf("HTTP/2.0 %d \r\n\r\n", status)), others)
+	e.status, e.answerStart, e.answerHead, e.encoding = status, now, head, strings.Join(encodings, ",")
 }
 
 // insertFields puts fields before the empty line that ends head.

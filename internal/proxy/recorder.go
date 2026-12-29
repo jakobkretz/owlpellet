@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -423,8 +424,9 @@ func (e finished) row() []any {
 			notes = append(notes, "only the beginning of the response body was recorded")
 		}
 		head := e.answerHead
-		if len(e.trailer) > 0 && bytes.HasSuffix(head, []byte("\r\n")) {
-			head = append(append(bytes.Clone(head[:len(head)-2]), e.trailer...), "\r\n"...)
+		if len(e.trailer) > 0 {
+			fields := bytes.TrimSuffix(bytes.TrimSuffix(head, []byte("\n")), []byte("\r")) // without the empty line
+			head = slices.Concat(fields, e.trailer, head[len(fields):])
 		}
 		raw := append(append(make([]byte, 0, len(head)+len(body)), head...), body...)
 		status, answered, length, answer = e.status, seconds(e.answerEnd), len(raw), raw

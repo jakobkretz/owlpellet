@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"log"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +53,34 @@ type exchange struct {
 
 	encoding string
 	notes    []string
+
+	interim *exchange // the answers before the real one, such as 103
+	early   bool      // whether there was one, also if it is not kept
+}
+
+// Most interim answers only say that the client may send the body. A second one says nothing more,
+// but Perl's LWP takes it for the real one.
+var onlyContinue = regexp.MustCompile(`(?i)^HTTP/\d\S* 100(?: (?:Continue)?)?\r?\n\r?\n$`)
+
+// before keeps an answer that came before the real one: curl can show it, and Python takes any
+// but 100 for the real one. If it is not clear where it ends, some clients saw a real one in it.
+func (e *exchange) before(status int, head []byte, clear bool, now time.Time) {
+	again := e.early
+	e.early = true
+	switch first := e.interim; {
+	case !again && onlyContinue.Match(head):
+		return
+	case first == nil:
+		e.interim = &exchange{protocol: e.protocol, method: e.method, path: e.path, created: now, requestDone: true,
+			pushed: e.pushed, answerStart: now, answerEnd: now, status: status, answerHead: head}
+	case len(first.answer.data) < headLimit:
+		first.answer.add(head)
+	default:
+		first.answer.cut = true
+	}
+	if !clear {
+		e.interim.notes = []string{noteEnds}
+	}
 }
 
 // observer reads a copy of what passes in one connection.
@@ -89,17 +118,31 @@ func (s *session) begins(now time.Time) time.Time {
 	return now
 }
 
-// state says whether every request has its answer, and whether the last one has at least the head
-// of it.
-func (s *session) state() (idle, headed, switched bool) {
+// progress is how much of its last answer a client may have seen.
+type progress int
+
+const (
+	nothing     progress = iota
+	onlyInterim          // which some clients take for the whole answer
+	headed
+	complete // and the request is complete, too
+)
+
+// state says how far the last request is, and whether both sides left HTTP/1.
+func (s *session) state() (seen progress, switched bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if h, ok := s.reader.(*http1); ok {
-		last := len(h.waiting) - 1
-		idle = last < 0 && h.sending == nil
-		headed = last < 0 || h.waiting[last] == h.answering && h.answerHead
+	h, ok := s.reader.(*http1)
+	switch {
+	case s.over || ok && len(h.waiting) == 0 && h.sending == nil:
+		seen = complete
+	case !ok:
+	case len(h.waiting) == 0 || h.answerHead && h.waiting[len(h.waiting)-1] == h.answering:
+		seen = headed
+	case h.taken:
+		seen = onlyInterim
 	}
-	return s.over || idle, headed, s.switched
+	return seen, s.switched
 }
 
 // clientGoesOn is called when the client asks for another target. It reports whether the client
@@ -179,6 +222,13 @@ func (s *session) clientStopped(notes ...string) {
 }
 
 func (s *session) finish(e *exchange) {
+	if first := e.interim; first != nil && e.answerStart.IsZero() {
+		e.status, e.answerHead, e.answer, e.answerStart, e.answerEnd = first.status, first.answerHead, first.answer, first.answerStart, first.answerEnd
+		e.notes = append(e.notes, first.notes...)
+	} else if first != nil {
+		first.notes = append(first.notes, noteInterim)
+		s.finish(first)
+	}
 	if !e.requestDone && !e.broken {
 		e.notes = append(e.notes, noteIncomplete)
 	}
@@ -215,7 +265,9 @@ const (
 	noteClientLeft = "the client left before the exchange ended"
 	noteTargetLeft = "the target closed the connection before the exchange ended"
 	noteStopped    = "the proxy stopped before the exchange ended"
+	noteEnds       = "clients may see different ends of this answer"
 	noteGoesOn     = "the end of the answer is not clear, it was taken to be where the client sent its next request"
+	noteInterim    = "an interim answer, the real one to this request has an entry of its own"
 
 	// With one of these, why_not_repeatable in python/owlpellet/backend.py refuses to send a
 	// request again, as a part of it is missing in the history.
@@ -237,14 +289,13 @@ type http1 struct {
 	waiting []*exchange // without a complete answer, oldest first
 
 	answering  *exchange
-	partHead   []byte
+	partHead   []byte // a head that is not complete
 	answerHead bool
 	answerBody framing
 
-	// The head of an answer before the real one. After "100 Continue" every client waits for the
-	// real one, but Python does not after others, such as 103.
-	interim   []byte
-	interimAt time.Time
+	// Whether the client may have taken an interim answer for the real one, as Python does with
+	// any but 100, or may have seen a real one in it. If so, it can go on before the real one ends.
+	taken bool
 
 	answers int // complete ones
 
@@ -321,18 +372,33 @@ func (h *http1) fromClient(p []byte, now time.Time) {
 // clientGoesOn ends an answer without a clear end: a client that sends its next request has seen
 // one. Otherwise, a target could have all later answers taken for a part of this one.
 func (h *http1) clientGoesOn(now time.Time) bool {
-	if !h.unclear() {
+	switch {
+	case h.isRest():
+		h.answerEnded(now)
+		return true
+	case !h.unclear():
 		return false
-	}
-	if len(h.waiting) == 0 {
+	case len(h.waiting) == 0:
 		return true
 	}
 	e := h.waiting[0]
+	var next []byte
+	if h.answering == nil || !h.answerHead && h.taken && !h.headEnds() { // what came after the interim answer is for the next request
+		e.answerStart, next = time.Time{}, h.partHead
+	} else {
+		h.cut(e)
+	}
 	h.answering = e
-	h.cut(e)
 	e.notes = append(e.notes, noteGoesOn)
 	h.answerEnded(now)
+	h.fromTarget(next, now)
 	return true
+}
+
+// isRest says that what came after the last answer is not HTTP. Most clients drop it, and some take
+// it for a part of that answer. None takes it for the beginning of the next.
+func (h *http1) isRest() bool {
+	return h.answers > 0 && len(h.waiting) == 0 && h.answering != nil && h.answerHead && h.answering.answerHead == nil
 }
 
 // unclear says that the client may have seen the end of the last answer, when none was seen here.
@@ -343,20 +409,18 @@ func (h *http1) unclear() bool {
 	case len(h.waiting) > 1:
 		return false
 	case h.answering != nil && h.answerHead:
-		return !h.answerBody.clear && asksHTTP(h.answering.head)
+		return (h.taken || !h.answerBody.clear) && asksHTTP(h.answering.head)
 	}
-	return h.interim != nil || h.answering != nil && hasLoneCR(h.partHead)
+	return h.taken || h.headEnds()
 }
+
+// headEnds says that for curl or Ruby, the head that is not complete has an end.
+func (h *http1) headEnds() bool { return hasLoneCR(h.partHead) || hasLineOfSpaces(h.partHead) }
 
 // cut takes what there is of an answer that does not come to its end.
 func (h *http1) cut(e *exchange) {
 	if !h.answerHead {
-		e.answerHead = h.partHead
-		if h.interim != nil {
-			e.answerHead, e.answerStart = h.interim, h.interimAt
-			e.answer.add(h.partHead)
-		}
-		e.status = statusOf(e.answerHead)
+		e.answerHead, e.status = h.partHead, statusOf(h.partHead)
 	}
 	e.answer.add(h.answerBody.line)
 	e.trailer = h.answerBody.trailer
@@ -382,10 +446,10 @@ func (h *http1) requestEnded(now time.Time) {
 func (h *http1) fromTarget(p []byte, now time.Time) {
 	if !h.begun {
 		// An HTTP/2 target may speak first; only the client's bytes say which it is.
-		if len(h.early) < headLimit {
-			h.early = append(h.early, p...)
+		if h.early = append(h.early, p...); len(h.early) <= headLimit {
+			return
 		}
-		return
+		p, h.early, h.begun = h.early, nil, true // no HTTP/2 target says that much
 	}
 	for len(p) > 0 {
 		if h.answering == nil {
@@ -416,7 +480,7 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 		if !startsLikeHTTP(h.partHead) {
 			e.notes = append(e.notes, "the answer is not HTTP")
 			e.answer.add(h.partHead)
-			h.answerHead, h.answerBody = true, framing{kind: untilClose}
+			h.answerHead, h.partHead, h.answerBody = true, nil, framing{kind: untilClose}
 			return
 		}
 		end := headEnd(h.partHead, before)
@@ -424,7 +488,6 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 			if len(h.partHead) <= headLimit {
 				return
 			}
-			end = len(h.partHead)
 			e.notes = append(e.notes, "the head of the answer did not end")
 			e.status, e.answerHead, h.partHead = statusOf(h.partHead), h.partHead, nil
 			h.answerHead, h.answerBody = true, framing{kind: untilClose}
@@ -433,23 +496,19 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 		p = p[end-before:]
 		head := h.partHead[:end:end]
 		h.partHead = nil
-		status := statusOf(head)
-		if status >= 100 && status < 200 && status != 101 && len(h.waiting) > 0 {
-			e.expects = e.expects && status != 100
-			if status != 100 {
-				h.interim, h.interimAt = head, e.answerStart
-			}
-			// The real answer still comes. Without one, the request got no answer.
-			e.answerStart, h.answering = time.Time{}, nil
+		status, sure := statusOf(head), hasOneStatus(head)
+		// Without having been asked, the client goes on with HTTP/1, whatever the target says.
+		changes := sure && status == 101 && len(values(e.head, "upgrade")) > 0
+		if sure && status >= 100 && status < 200 && !changes && len(h.waiting) > 0 {
+			clear := isPlain(head) && hasNoBody(head)
+			e.expects, h.taken = e.expects && status != 100, status != 100 || !clear || e.early
+			e.before(status, head, clear, h.s.begins(now))
+			e.answerStart, h.answering = time.Time{}, nil // the real answer still comes
 			continue
 		}
 		e.status, e.answerHead = status, head
-		if isOdd(head, aboutLength...) {
-			e.notes = append(e.notes, "clients may see different ends of this answer: a line about its length starts with a space or has one before its colon")
-		}
 		e.encoding = strings.Join(values(head, "content-encoding"), ",")
-		// Without having been asked, the client goes on with HTTP/1, whatever the target says.
-		if status == 101 && len(values(e.head, "upgrade")) > 0 {
+		if changes {
 			h.switched(e, p, now)
 			return
 		}
@@ -462,7 +521,8 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 
 func (h *http1) answerEnded(now time.Time) {
 	e := h.answering
-	h.answering, h.interim = nil, nil
+	h.nameEnd(e, h.answerBody.done)
+	h.answering, h.partHead, h.taken = nil, nil, false
 	h.answers++
 	e.answerDone, e.answerEnd = true, now
 	e.trailer = h.answerBody.trailer
@@ -475,6 +535,13 @@ func (h *http1) answerEnded(now time.Time) {
 		return
 	}
 	h.finishIfDone(e)
+}
+
+// nameEnd says so when clients do not agree on the end of an answer.
+func (h *http1) nameEnd(e *exchange, whole bool) {
+	if whole && !h.answerBody.clear && e.answerHead != nil {
+		e.notes = append(e.notes, noteEnds)
+	}
 }
 
 func (h *http1) finishIfDone(e *exchange) {
@@ -533,10 +600,11 @@ func (h *http1) closed(targetEnded bool, reason string, now time.Time) {
 	if h.answering != nil && len(unfinished) == 0 {
 		unfinished = []*exchange{h.answering}
 	}
-	for i, e := range unfinished {
+	for _, e := range unfinished {
 		complete := e == h.answering && h.answerHead && h.answerBody.kind == untilClose && targetEnded
-		if e == h.answering || i == 0 && h.interim != nil {
+		if e == h.answering {
 			e.answerEnd = now
+			h.nameEnd(e, h.answerHead)
 			h.cut(e)
 		}
 		if !complete || !e.requestDone && !e.broken {

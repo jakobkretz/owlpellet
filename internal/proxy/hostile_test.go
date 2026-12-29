@@ -200,20 +200,19 @@ func TestALengthThatNotAllClientsSeeHidesNothing(t *testing.T) {
 	}
 }
 
-// Clients do not agree on where these answers end. Tried with curl, Python and Chrome.
+// Clients do not agree on where these answers end. Tried with curl, Python, Ruby and Chrome.
 func TestAClientThatGoesOnHasSeenTheEnd(t *testing.T) {
 	const length, chunks = "Content-Length", "Transfer-Encoding: chunked\r\n\r\n"
 	for answer, noted := range map[string]bool{
 		"200 OK\r\n" + length + " : 99999\r\n" + length + ": 5\r\n\r\nfirst":        true,
 		"200 OK\r\nTransfer-Encoding : chunked\r\n" + length + ": 5\r\n\r\nfirst":   true,
 		"200 OK\r\n" + length + ": 5\r\n Transfer-Encoding: chunked\r\n\r\nfirst":   true,
-		"200 OK\r\nTransfer-Encoding : chunked\r\n\r\n5;a\r\nfirst\r\n0\r\n\r\n":    true,
 		"200 OK\r\nTransfer-Encoding: identity\r\n" + length + ": 5\r\n\r\nfirst":   false,
 		"200 OK\r\nTransfer-Encoding: x\r\n" + length + ": 99999\r\n\r\nfirst":      true,
 		"200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nfirst\r\n0\r\n\r\n": false,
-		"HTTP/1.0 200 OK\r\n" + chunks + "5;a\r\nfirst\r\n0\r\n\r\n":                true,
-		"200 OK\r\nTransfer-Encoding: x, chunked\r\n\r\n5;a\r\nfirst\r\n0\r\n\r\n":  true,
+		"200 OK\r\nTransfer-Encoding: x, chunked\r\n\r\n5\r\nfirst\r\n0\r\n\r\n":    false,
 		"200 OK\r\n" + length + ": 99999\r\n" + length + ": 5\r\n\r\nfirst":         true,
+		"200 OK\r\n" + length + ": 5\r\n" + length + ": 99999\r\n\r\nfirst":         true,
 		"200 OK\r\n" + length + ": 5 5\r\n\r\nfirst":                                true,
 		"200 OK\r\nX: a\r" + length + ": 5\r\n" + length + ": 99999\r\n\r\nfirst":   true,
 		"200 OK\r\n" + length + ": 99999\r\nX: a\r" + chunks + "5\r\nfirst":         true,
@@ -221,8 +220,13 @@ func TestAClientThatGoesOnHasSeenTheEnd(t *testing.T) {
 		"HTTP/1.1\x1c204 200 OK\r\n" + length + ": 99999\r\n\r\n":                   true,
 		"abcdHTTP/1.1 200 OK\r\n" + length + ": 5\r\n\r\nfirst":                     true,
 		"200 OK\r\n" + length + ": 5\r\n\rX: y\r\nfirst\r\n\r\n":                    true,
+		"200 OK\r\n" + length + ": 5\r\nX: y\r\n \r\nfirst":                         true,
+		"200 OK\r\n" + length + ": 99999\r\nX: y\r\n\t\r\nfirst: 1\r\n\r\n":         true,
 		"200 OK\r\n" + length + ": 5\r\n\rX: y\r\nfirst":                            true,
 		"205 Reset Content\r\n" + length + ": 99999\r\n\r\n":                        true,
+		"205 Reset Content\r\n" + chunks:                                            true,
+		"200 OK\r\n X: y\r\n" + length + ": 99999\r\n\r\nfirst":                     true,
+		"205 Reset Content\r\nX: y\r\n\r\n":                                         true,
 		"200 OK\r\n" + chunks + "5 5\r\nfirst\r\n0\r\n\r\n":                         true,
 		"200 OK\r\n" + chunks + "5\r\nfirstXX0\r\nffff\r\n\r\n":                     true,
 		"200 OK\r\n" + chunks + "5\r\nfirst\n10000\r\n\r\n":                         true,
@@ -247,7 +251,7 @@ func TestAClientThatGoesOnHasSeenTheEnd(t *testing.T) {
 		if raw := string(first.answerHead) + string(first.answer.data); noted && !strings.Contains(answer, "1.1 200 OK\r\nTransfer-Encoding: chunked\r\n") && raw != answer {
 			t.Errorf("%q: recorded as %q", answer, raw)
 		}
-		if said := strings.Contains(strings.Join(first.notes, "; "), noteGoesOn); said != noted {
+		if slices.Contains(first.notes, noteGoesOn) != noted || slices.Contains(first.notes, noteEnds) || !noted && len(first.notes) > 0 {
 			t.Errorf("%q: %q", answer, first.notes)
 		}
 		if second.status != 201 || string(second.answer.data) != "secnd" || len(second.notes) > 0 {
@@ -261,9 +265,12 @@ func TestARequestThatComesEarlyCutsNoAnswer(t *testing.T) {
 	for _, parts := range [][2]string{
 		{"Content-Length: 10\r\n\r\nfirst", "after"},
 		{"Transfer-Encoding: Chunked\r\n\r\n5\r\nfirst\r\n5\r\n", "after\r\n0\r\n\r\n"},
+		{"Transfer-Encoding: gzip, chunked\r\n\r\n5\r\nfirst\r\n5\r\n", "after\r\n0\r\n\r\n"},
 		{"Content-Length: 10\r\nX: ", "y\r\n\r\nfirstafter"},
 		{"Content-Length: 10\r\nX: y\r", "\n\r\nfirstafter"},
+		{"Content-Length: 10\r\nX: y\r\n ", "z\r\n\r\nfirstafter"},
 		{"Content-Length: 10\r\nContent-Length: 10\r\n\r\nfirst", "after"},
+		{"Content-Length: 10 \r\nX-Long: one\r\n two\r\n\r\nfirst", "after"},
 	} {
 		found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n"+parts[0], "GET /2 HTTP/1.1\r\n\r\n", parts[1]+"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nsecnd")
 		if len(found) != 2 || string(found[0].answer.data) != "firstafter" || string(found[1].answer.data) != "secnd" || len(found[0].notes)+len(found[1].notes) > 0 {
@@ -286,7 +293,6 @@ func TestARequestThatComesEarlyCutsNoAnswer(t *testing.T) {
 func TestWhatIsNoSizeOfAChunkIsContent(t *testing.T) {
 	for _, answer := range []string{
 		"Transfer-Encoding : chunked\r\n\r\n482913", "Transfer-Encoding: chunked\r\n\r\nno size\nat all",
-		"Transfer-Encoding: gzip, chunked\r\n\r\n5;what Python sees\r\nfirst\r\n0\r\n\r\n",
 		"Transfer-Encoding: chunked\r\n\r\nno line at all", "Transfer-Encoding: chunked\r\n\r\n" + strings.Repeat("a", headLimit+1),
 	} {
 		_, body, _ := strings.Cut(answer, "\r\n\r\n")
@@ -295,53 +301,248 @@ func TestWhatIsNoSizeOfAChunkIsContent(t *testing.T) {
 			t.Errorf("%.60q: %.60q", answer, found[0].answer.data)
 		}
 	}
-	if found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-End: 1\r\n"); string(found[0].trailer) != "X-End: 1\r\n" {
+	// A client that does not see the chunks sees what is behind their sizes. The answer ends all the same.
+	for _, head := range []string{
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked",
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked ", "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked",
+		"HTTP/1.1 200 OK\r\nno header\r\nTransfer-Encoding: chunked", "HTTP/1.1 200 OK\r\na\nTransfer-Encoding: chunked",
+		"HTTP/1.1 200 OK\r\nX Y: z\r\nTransfer-Encoding: chunked", "HTTP/1.1 200 OK\r\nX\xe4: z\r\nTransfer-Encoding: chunked",
+		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked",
+	} {
+		found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n", head+"\r\n\r\n5;what some see\r\nfirst\r\n0;and this\r\nX-End: 1;2\r\n\r\nHTTP/1.1 201 Made\r\nContent-Length: 0\r\n\r\n")
+		if len(found) != 2 || string(found[0].answer.data) != "5;what some see\r\nfirst0;and this\r\n" || string(found[0].trailer) != "X-End: 1;2\r\n" || !slices.Equal(found[0].notes, []string{noteEnds}) || found[1].status != 201 {
+			t.Errorf("%q: %+v", head, found)
+		}
+	}
+	// Here, no client takes it for content.
+	found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nEmpty:\r\nX-Y_1: a: b\r\nTRANSFER-Encoding:\tchunked\r\n\r\n5;a=b\r\nfirst\r\n0\r\n\r\n")
+	if string(found[0].answer.data) != "first" {
+		t.Errorf("%q", found[0].answer.data)
+	}
+	if found = recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-End: 1\r\n"); string(found[0].trailer) != "X-End: 1\r\n" {
 		t.Errorf("%+v", found)
 	}
+	// The trailer is a part of the head, whatever the empty line behind it looks like.
+	for end, want := range map[string]string{
+		"\r\n\r\n": "\r\nX-End: 1\r\n\r\na", "\r\n\n": "\r\nX-End: 1\r\n\na", "\n\n": "\nX-End: 1\r\n\na", "\n\r\n": "\nX-End: 1\r\n\r\na",
+	} {
+		const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"
+		found = recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", head+end+"1\r\na\r\n0\r\nX-End: 1\r\n\r\n")
+		if raw := found[0].row()[columnResponse].([]byte); string(raw) != head+want {
+			t.Errorf("%q: %q", end, raw)
+		}
+	}
 	// What is left of one answer is not a part of the next.
-	found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n0\r\nX-End: 1\r\nleft", "GET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nA: b")
+	found = recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n0\r\nX-End: 1\r\nleft", "GET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nA: b")
 	if len(found) != 2 || string(found[0].answer.data) != "aleft" || string(found[0].trailer) != "X-End: 1\r\n" || len(found[1].answer.data)+len(found[1].trailer) > 0 {
 		t.Errorf("%+v", found)
 	}
 }
 
 // curl and Python show it as a part of the answer before: they do not read this length.
-func TestAnInterimAnswerIsTheWholeOneIfTheClientGoesOn(t *testing.T) {
+func TestAnInterimAnswerIsNotLost(t *testing.T) {
 	const early, ok = "HTTP/1.1 103 Early Hints\r\nX: s3cr3t\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n"
+	const goOn, goOnToo = "HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 100 Continue\r\nX: s3cr3t\r\n\r\n"
 	one, two, three := "GET /1 HTTP/1.1\r\n\r\n", "GET /2 HTTP/1.1\r\n\r\n", "GET /3 HTTP/1.1\r\n\r\n"
+	// Python takes any but 100 for the whole answer and goes on, also when the target is ahead of it.
 	for i, turns := range [][]string{
 		{one, early, two, ok + "2", three, ok + "3"},
-		{one, early + "HTTP/1.1 2", two, "00 OK\r\n\r\n", three, ok + "3"}, // a target that is ahead of the client
+		{one, early + goOnToo, two, ok + "2", three, ok + "3"},
+		{one, early + ok[:10], two, ok[10:] + "2", three, ok + "3"},
+		{one, goOn + goOn, two, ok + "2", three, ok + "3"}, // LWP skips only one
+		{one, "HTTP/1.1 101 X\r\n\r\n", two, ok + "2", three, ok + "3"},
+		// For Ruby, the line of spaces ends the interim answer, and the real one follows.
+		{one, "HTTP/1.1 100 Continue\r\nX: y\r\n \r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", two, ok + "2", three, ok + "3"},
 	} {
 		found := recorded(t, nil, turns...)
-		if len(found) != 3 || found[0].status != 103 || string(found[0].answerHead) != early || found[0].answerStart.IsZero() || !slices.Contains(found[0].notes, noteGoesOn) {
+		if len(found) != 3 || found[0].status != statusOf([]byte(turns[1])) || slices.Contains(found[0].notes, noteEnds) != (i == 5) || !strings.HasPrefix(turns[1], string(found[0].answerHead)+string(found[0].answer.data)) || found[0].answerStart.IsZero() || !slices.Contains(found[0].notes, noteGoesOn) {
 			t.Errorf("%d: %+v", i, found)
 			continue
 		}
-		if whole := string(found[0].answer.data) + string(found[1].answerHead) + string(found[1].answer.data); whole != strings.TrimPrefix(turns[1]+turns[3], early) {
-			t.Errorf("%d: %q", i, whole)
-		}
-		if found[2].path != "/3" || string(found[2].answer.data) != "3" || len(found[2].notes) > 0 {
-			t.Errorf("%d: %+v", i, found[2])
-		}
-	}
-	for _, more := range []string{"", "HTTP/1.1 2"} {
-		found := recorded(t, nil, one, early+more)
-		if len(found) != 1 || found[0].status != 103 || string(found[0].answerHead) != early || string(found[0].answer.data) != more || !slices.Contains(found[0].notes, noteTargetLeft) {
-			t.Errorf("%q: %+v", more, found)
-		}
-	}
-	// Every client waits after a 100. And after the real answer, a 103 before it says nothing more.
-	for i, turns := range [][]string{
-		{one, "HTTP/1.1 100 Continue\r\n\r\n", two, ok + "1" + ok + "2"},
-		{one, early + ok + "1", two, "", three, ok + "2" + ok + "3"},
-		{one + two, early, three, ok + "1" + ok + "2" + ok + "3"},
-	} {
-		for n, e := range recorded(t, nil, turns...) {
-			if string(e.answer.data) != fmt.Sprint(n+1) || e.path != fmt.Sprintf("/%d", n+1) || len(e.notes) > 0 {
+		for n, e := range found[1:] {
+			if e.path != fmt.Sprintf("/%d", n+2) || e.status != 200 || string(e.answer.data) != fmt.Sprint(n+2) {
 				t.Errorf("%d: %+v", i, e)
 			}
 		}
+	}
+	// Every other client waits, and there Python goes on within the real answer.
+	for i, test := range []struct {
+		interim string
+		goesOn  bool
+		turns   []string
+	}{
+		{"", false, []string{one, goOn, two, ok + "1" + ok + "2"}},
+		{goOnToo, false, []string{one, goOnToo, two, ok + "1" + ok + "2"}},
+		{early, false, []string{one, early + ok + "1", two, "", three, ok + "2" + ok + "3"}},
+		{early + goOn + early, false, []string{one + two, early + goOn + early, three, ok + "1" + ok + "2" + ok + "3"}},
+		{"HTTP/1.1 101 X\r\n\r\n", false, []string{one, "HTTP/1.1 101 X\r\n\r\n" + ok + "1", two, ok + "2"}}, // Ruby skips it if it has not asked
+		{early, true, []string{one, early + "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Length: 1\r\n\r\n1", two, ok + "2"}},
+		{early, true, []string{one, early + "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n1", two, ok + "2"}},
+		{early, true, []string{one, early, "", "HTTP/1.1 200 OK\r\n\r\n1", two, ok + "2", three, ok + "3"}},
+		// curl and Ruby have read the real one, too: for them, its head has an end.
+		{early, true, []string{one, early + "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\r\n1", two, ok + "2", three, ok + "3"}},
+		{early, true, []string{one, early + "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\t\r\n1", two, "", three, ok + "2" + ok + "3"}},
+	} {
+		found := recorded(t, nil, test.turns...)
+		if first := found[0]; test.interim != "" {
+			if string(first.answerHead)+string(first.answer.data) != test.interim || first.status != statusOf(first.answerHead) || first.path != "/1" || len(first.head) > 0 || !slices.Equal(first.notes, []string{noteInterim}) {
+				t.Errorf("%d: %+v", i, first)
+			}
+			found = found[1:]
+		}
+		for n, e := range found {
+			if whole := string(e.answerHead) + string(e.answer.data); !strings.HasSuffix(whole, fmt.Sprint("\n", n+1)) || e.path != fmt.Sprintf("/%d", n+1) || slices.Contains(e.notes, noteGoesOn) != (test.goesOn && n == 0) {
+				t.Errorf("%d: %+v", i, e)
+			}
+		}
+	}
+	for interim, notes := range map[string][]string{
+		"HTTP/1.1 100 Go\r\n \r\nHTTP/1.1 200 OK\r\nContent-Length: 38\r\n\r\n": {noteEnds, noteInterim},
+		"HTTP/1.1 199 X\r\nContent-Length: 38\r\n\r\n":                          {noteEnds, noteInterim}, "HTTP/1.1 199 X\r\nTransfer-Encoding: chunked\r\n\r\n": {noteEnds, noteInterim},
+		"HTTP/1.1 100 Go\r\nContent-Length: 0\r\n\r\n": {noteInterim},
+	} {
+		if found := recorded(t, nil, one, interim+ok); len(found) != 2 || !slices.Equal(found[0].notes, notes) {
+			t.Errorf("%q: %+v", interim, found)
+		}
+	}
+	// The real one does not come, or not all of it.
+	if found := recorded(t, nil, one, early); len(found) != 1 || found[0].status != 103 || string(found[0].answerHead) != early || !slices.Equal(found[0].notes, []string{noteTargetLeft}) {
+		t.Errorf("%+v", found)
+	}
+	if found := recorded(t, nil, one, early+ok[:20]); len(found) != 2 || string(found[0].answerHead) != early || string(found[1].answerHead) != ok[:20] || !slices.Equal(found[1].notes, []string{noteTargetLeft}) {
+		t.Errorf("%+v", found)
+	}
+}
+
+func TestAnInterimAnswerOverHTTP2IsNotLost(t *testing.T) {
+	asked := frame(frameHeaders, flagEndHeaders|flagEndStream, 1, fields(":method", "GET", ":path", "/1"))
+	early := frame(frameHeaders, flagEndHeaders, 1, fields(":status", "103", "x", "s3cr3t"))
+	answer := frame(frameHeaders, flagEndHeaders|flagEndStream, 1, fields(":status", "200"))
+	found := recorded(t, http2Reader, asked, early+answer)
+	if len(found) != 2 || found[0].status != 103 || !bytes.Contains(found[0].answerHead, []byte("x: s3cr3t\r\n")) || !slices.Equal(found[0].notes, []string{noteInterim}) || found[1].status != 200 || len(found[1].notes) > 0 {
+		t.Errorf("%+v", found)
+	}
+	if found = recorded(t, http2Reader, asked, early); len(found) != 1 || found[0].status != 103 || !slices.Equal(found[0].notes, []string{noteTargetLeft}) {
+		t.Errorf("%+v", found)
+	}
+	if found = recorded(t, http2Reader, asked, frame(frameHeaders, flagEndHeaders, 1, fields(":status", "100"))+answer); len(found) != 1 || found[0].status != 200 {
+		t.Errorf("%+v", found)
+	}
+	made := promise(2, ":method", "GET", ":path", "/made-up") + frame(frameHeaders, flagEndHeaders, 2, fields(":status", "103")) + frame(frameHeaders, flagEndHeaders|flagEndStream, 2, fields(":status", "200"))
+	if found = recorded(t, http2Reader, asked, made+answer); len(found) != 3 || !found[0].pushed || !found[1].pushed || found[2].pushed {
+		t.Errorf("%+v", found)
+	}
+	var block bytes.Buffer
+	encoder := hpack.NewEncoder(&block)
+	for range 2 * headLimit / 3900 { // after the first, a few bytes each
+		_ = encoder.WriteField(hpack.HeaderField{Name: ":status", Value: "103"})
+		_ = encoder.WriteField(hpack.HeaderField{Name: "a", Value: strings.Repeat("x", 3900)})
+		early += frame(frameHeaders, flagEndHeaders, 1, block.Bytes())
+		block.Reset()
+	}
+	if found = recorded(t, http2Reader, asked, early+answer); len(found) != 2 || len(found[0].answer.data) > headLimit+5000 || !found[0].answer.cut {
+		t.Errorf("%d entries, %d bytes", len(found), len(found[0].answer.data))
+	}
+}
+
+// Clients do not agree on where these end either, but here an end is seen.
+func TestAnEndThatIsNotClearIsNamed(t *testing.T) {
+	const forged = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+	for answer, rest := range map[string]string{
+		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 11\r\n\r\nfirst, more":    "",
+		"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nfirst":                               ", more",
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: x\r\nContent-Length: 5\r\n\r\nfirst":        ", more",
+		"HTTP/1.1 100 Go\r\n\rx\r\nHTTP/1.1 200 OK\r\nContent-Length: 45\r\n\r\n" + forged: "", // curl sees a 200
+		"HTTP/1.1\x1c200 100\r\nX: y\r\nContent-Length: 45\r\n\r\n" + forged:               "", // and Python here
+		"HTTP/1.1\x1c200 101\r\nUpgrade: x\r\nContent-Length: 45\r\n\r\n" + forged:         "",
+		"HTTP/1.1\x1c200 204\r\nX: y\r\nContent-Length: 45\r\n\r\n" + forged:               "",
+		"HTTP/1.1 204 No Content\r\nX: y\r\n \r\n" + forged:                                "",                        // two answers for Ruby
+		"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n":                    "5\r\nfirst\r\n0\r\n\r\n", // Python reads it
+	} {
+		found := recorded(t, nil, "GET /1 HTTP/1.1\r\nUpgrade: x\r\n\r\n", answer, "", rest, "GET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 201 Made\r\nContent-Length: 5\r\n\r\nsecnd")
+		first, last := found[0], found[len(found)-1]
+		if string(first.answerHead)+string(first.answer.data) != answer || !slices.Equal(first.notes, []string{noteEnds}) {
+			t.Errorf("%q: recorded as %q %q, %q", answer, first.answerHead, first.answer.data, first.notes)
+		}
+		if last.path != "/2" || last.status != 201 || string(last.answer.data) != "secnd" || len(last.notes) > 0 {
+			t.Errorf("after %q: %+v", answer, last)
+		}
+		if between := found[1 : len(found)-1]; rest == "" && len(between) > 0 || rest != "" && (len(between) != 1 || string(between[0].answer.data) != rest || !slices.Contains(between[0].notes, "the answer is not HTTP")) {
+			t.Errorf("%q: %+v", answer, between)
+		}
+	}
+	for answer, notes := range map[string][]string{ // after HEAD, no client reads a body
+		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n": nil, "HTTP/1.1\x1c200 100\r\nX: y\r\n\r\n": {noteEnds},
+		"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n": nil, "HTTP/1.1 200 OK\r\nX: y\r\n \r\n" + forged: {noteEnds},
+	} {
+		if found := recorded(t, nil, "HEAD / HTTP/1.1\r\n\r\n", answer); len(found) != 1 || !slices.Equal(found[0].notes, notes) {
+			t.Errorf("%q: %+v", answer, found)
+		}
+	}
+}
+
+// Some servers send more than they say. Python and Java drop it if it comes with the answer.
+func TestWhatFollowsAnAnswerIsNoPartOfTheNext(t *testing.T) {
+	const first, ok = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst", "HTTP/1.1 201 Made\r\nContent-Length: 5\r\n\r\nsecnd"
+	one, two := "GET /1 HTTP/1.1\r\n\r\n", "GET /2 HTTP/1.1\r\n\r\n"
+	for _, test := range []struct {
+		turns               []string
+		entries, status     int
+		body, between, note string
+	}{
+		{[]string{one, first + ", more", two, ok}, 3, 201, "secnd", ", more", ""},
+		{[]string{one, first, "", ", more", "", " and more", two, ok}, 3, 201, "secnd", ", more and more", ""},
+		// Here, clients take it for the next answer.
+		{[]string{one, first, two, ", more" + ok}, 2, 0, ", more" + ok, "", "the answer is not HTTP"},
+		{[]string{one, first, "", ok[:len(ok)-3], two, ok[len(ok)-3:]}, 2, 201, "secnd", "", "the answer began before the request"},
+	} {
+		found := recorded(t, nil, test.turns...)
+		if len(found) != test.entries {
+			t.Errorf("%q: %+v", test.turns, found)
+			continue
+		}
+		last := found[len(found)-1]
+		if string(found[0].answer.data) != "first" || len(found[0].notes) > 0 || last.path != "/2" || last.status != test.status || string(last.answer.data) != test.body || (test.note == "") != (len(last.notes) == 0) || test.note != "" && !slices.Contains(last.notes, test.note) {
+			t.Errorf("%q: %+v, %+v", test.turns, found[0], last)
+		}
+		if len(found) == 3 && string(found[1].answer.data) != test.between {
+			t.Errorf("%q: %q", test.turns, found[1].answer.data)
+		}
+	}
+	// With a request, it is the answer.
+	found := recorded(t, nil, one, first, two, "no HTTP", "GET /3 HTTP/1.1\r\n\r\n", ok)
+	if len(found) != 3 || string(found[1].answer.data) != "no HTTP" || !slices.Equal(found[1].notes, []string{"the answer is not HTTP", noteGoesOn}) || found[2].status != 201 {
+		t.Errorf("%+v", found)
+	}
+}
+
+func TestNothingIsLeftOutBecauseItIsLong(t *testing.T) {
+	out := &recorder{finished: make(chan finished, 10), sessions: map[*session]struct{}{}}
+	s := out.session("", "h", 1, false)
+	first := strings.Repeat("a", headLimit) // before the client says anything
+	s.see(false, []byte(first))
+	s.see(false, []byte("s3cr3t"))
+	if waits := len(s.reader.(*http1).early); waits > 0 {
+		t.Errorf("%d bytes still wait for the client", waits)
+	}
+	s.see(true, []byte("hello"))
+	s.see(false, []byte("more"))
+	s.end(true, noteTargetLeft)
+	if e := <-out.finished; string(e.answer.data) != first+"s3cr3tmore" || string(e.head) != "hello" {
+		t.Errorf("%d bytes for %q", len(e.answer.data), e.head)
+	}
+	trailers := strings.Repeat("X: "+strings.Repeat("a", 1000)+"\r\n", 2*headLimit/1000) + "X: s3cr3t\r\nY: s3cr3t\r\n"
+	found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"+trailers+"\r\n")
+	if whole := string(found[0].trailer) + string(found[0].answer.data); len(found) != 1 || strings.Count(whole, "s3cr3t") != 2 || len(found[0].trailer) > headLimit+2000 {
+		t.Errorf("%d entries, %d bytes of %d, %d in the trailer", len(found), len(whole), len(trailers), len(found[0].trailer))
+	}
+}
+
+func TestAHeadWithoutAnEndHidesNoAnswer(t *testing.T) {
+	long := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX: " + strings.Repeat("a", headLimit) + "\r\n\r\nfirst"
+	found := recorded(t, nil, "GET /1 HTTP/1.1\r\n\r\n", long[:headLimit+1], "", long[headLimit+1:], "GET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 201 Made\r\nContent-Length: 5\r\n\r\nsecnd")
+	if len(found) != 2 || found[0].status != 200 || string(found[0].answerHead)+string(found[0].answer.data) != long || !slices.Contains(found[0].notes, noteGoesOn) || found[1].status != 201 || string(found[1].answer.data) != "secnd" {
+		t.Errorf("%d entries", len(found))
 	}
 }
 

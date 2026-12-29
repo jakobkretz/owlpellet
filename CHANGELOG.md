@@ -4,7 +4,7 @@ Notable changes to owlpellet. While the version starts with 0, any version may c
 
 ## Unreleased
 
-- Faster: 1.5 to 2 times as many requests per second, and searches during a scan take about half as long. A new history also takes about a third less space; an older one keeps its format and works as it is. In exchange, more is missing after `kill -9` under full load, up to about 2,500 of the newest entries. After Ctrl-C or SIGTERM nothing is.
+- Faster: 1.5 to 2 times as many requests per second, and searches during a scan take about half as long. A new history has larger pages; an older one keeps its format and works as it is. In exchange, more is missing after `kill -9` under full load, up to about 2,500 of the newest entries. After Ctrl-C or SIGTERM nothing is.
 - `repeat_request` changes the fields of a form body with `form`. `params` changes only the address, so a field of the body kept its old value without a word. `params` and `form` refuse values that they cannot write, such as an object, and write `True` as `true`.
 - When the history cannot be written, for example because the disk is full, the proxy refuses new connections with status 502 and the reason, and keeps what it has until there is room. Before, entries were lost with only a line in the log. A proxy that ends without room exits with status 1.
 - `owlpellet send` records a request that was stopped while it waited for the answer or stored it. With more than one answer, it returns the one to the request, not the one that was complete first. When the target cannot be reached or closes the connection at once, one entry holds the whole request and the reason. Before, an HTTP/2 request could be without an entry and an error, or its body in an entry of its own.
@@ -16,15 +16,17 @@ Notable changes to owlpellet. While the version starts with 0, any version may c
 - WebSocket messages and requests that arrive in one packet keep their order in the history.
 - A response that was packed more than once is unpacked. A body that cannot be unpacked completely has a `note`.
 - Security: a target could fill the history with requests it made up (HTTP/2 server push), and they looked like those of the client. They are left out if the client does not accept them. Otherwise they are limited, have no agent, and a `note` says what they are.
-- Security: a target could hide a part of its answer from the history, or have all later answers of a connection recorded as a part of the first one. It only had to leave open where an answer ends, for example with two lengths. Now nothing is left out. Such an answer ends where the client sends its next request, and the `note` says so. A next request to another target no longer waits a minute after it. It could also answer in the name of the next target, if the client used one connection of the proxy for both.
-- If only an interim answer other than `100 Continue` came, such as `103`, it is recorded as the answer, because Python takes it for one. An answer with `Transfer-Encoding: identity` and a length ends with this length. Before, `repeat_request` waited for more until its time was over.
-- `modified(..., placeholders=...)` keeps placeholders only in the new names and values of `params`. Before, recorded text that looked like one was filled in, too, and one in a name was not.
+- Security: a target could leave open where its answer ends, for example with two lengths, or write headers that not all clients read. With that, it could hide a part of the answer from the history, or have all later answers of the connection recorded as a part of it. When a client used one connection to the proxy for several targets, it could also answer in the name of the next target, or hold up the next request for a minute. Now nothing is left out. Such an answer ends at the latest where the client sends its next request, and the `note` says that its end is not clear. If that request is for another target, the connection to the first one is closed at once.
+- An interim answer such as `103 Early Hints` gets an entry of its own with a `note`, because curl can show it and Python takes it for the answer. If no real answer follows, it is recorded as the answer. Before, it was not in the history. The first plain `100 Continue` still is not.
+- When a target closed the connection of a client that used it for several targets, a request for the next one could still be sent. The client got no answer and asked again, so that target got the request twice.
+- An answer with `Transfer-Encoding: identity` and a length ends with this length. Before, `repeat_request` waited for more until its time was over.
+- `modified(..., placeholders=...)` keeps placeholders only in the new names and values of `params` and `form`. Before, recorded text that looked like one was filled in, too, and one in a name was not.
 - For very old TLS servers the proxy starts `openssl`. After Ctrl-C or a reset connection, a part of their answer could look like all of it. After SIGTERM, `openssl` went on without the proxy.
 - One failed TLS handshake no longer makes all later connections to a target use HTTP/1.1.
 - Security: a user name and password for the proxy could still reach a target, with a space before the colon of `Proxy-Authorization`, after a target had refused a body (`Expect: 100-continue`), or after a request with chunks that cannot be read. In the last two cases, the next request also went to the wrong target.
 - Closing the terminal ends the proxy like Ctrl-C, so what is open is recorded. What arrives while the proxy ends is only sent if it is recorded.
 - `owlpellet send` says in the `note` when it left out spaces around the name of a header for HTTP/2. A line without a name is left out and named, too.
-- A slow client that stops sending gets the whole answer. A TLS connection that could not be passed on and HTTP/2 headers that were cut have a `note`.
+- A slow client that stops sending gets the whole answer. The trailer of an answer is recorded, whatever the empty line after its head looks like. A TLS connection that could not be passed on and HTTP/2 headers that were cut have a `note`.
 
 ## 0.4.1 - 2026-12-27
 
