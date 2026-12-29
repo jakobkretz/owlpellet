@@ -175,6 +175,24 @@ def test_websocket_messages_are_no_endpoints(traffic: Traffic, store: HistorySto
     assert store.sitemap()["entries"] == []
 
 
+def test_interim_answers_are_no_requests(traffic: Traffic, store: HistoryStore) -> None:
+    ids = []
+    for path, status in (("/page", 200), ("/guess", 404)):
+        ids.append(traffic.add(f"GET {path} HTTP/1.1\r\n\r\n", f"HTTP/1.1 {status} X\r\n\r\n"))
+        traffic.add(b"", "HTTP/1.1 103 X\r\n\r\n", method="", path=path)
+    _get(traffic, "/only", 103)  # the client went on before the real answer
+    _get(traffic, "/chat", 101)  # the real answer for a WebSocket
+
+    page = store.sitemap(parent_id="https://shop.test/")
+    chat, entry = page["entries"]
+    assert (chat["label"], chat["status_codes"]) == ("GET /chat", [101])
+    assert (entry["label"], entry["requests"], entry["status_codes"]) == ("GET /page", 1, [200])
+    assert entry["last_request_id"] == ids[0]
+    assert page["hidden_without_content"] == 2
+    details = store.sitemap_entry(entry["id"])["entry"]
+    assert [row["id"] for row in details["related_requests"]["requests"]] == [ids[0]]
+
+
 def test_a_folder_does_not_swallow_its_neighbours(traffic: Traffic, store: HistoryStore) -> None:
     # In LIKE and GLOB patterns these characters would match others.
     for path in ("/a_b/x", "/aXb/y", "/a%/z", "/a*/w", "/[a]/v"):

@@ -192,7 +192,7 @@ def address(info: RequestInfo | Target, path: str) -> str:
 
 @dataclass(frozen=True)
 class Draft:
-    """A changed request before it is sent. ``url`` and headers may hold placeholders."""
+    """A changed request before it is sent. ``url``, headers and body may hold placeholders."""
 
     url: str
     request: RequestText
@@ -490,11 +490,11 @@ def parse_response(raw: bytes | None) -> ResponseText | None:
     parts = first.split()
     if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
         return None
-    headers: dict[str, str] = {}
     spelled: dict[str, str] = {}
+    values: dict[str, list[str]] = {}
     for name, value in filter(None, map(_header, lines)):
-        key = spelled.setdefault(name.lower(), name)
-        headers[key] = f"{headers[key]}\n{value}" if key in headers else value
+        values.setdefault(spelled.setdefault(name.lower(), name), []).append(value)
+    headers = {name: "\n".join(found) for name, found in values.items()}
     return ResponseText(int(parts[1]), headers, body)
 
 

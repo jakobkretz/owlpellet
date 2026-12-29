@@ -289,7 +289,7 @@ func (h *http2) answerFields(stream uint32, fields []hpack.HeaderField, now time
 	}
 	head := insertFields([]byte(fmt.Sprintf("HTTP/2.0 %d \r\n\r\n", status)), others)
 	if status >= 100 && status < 200 {
-		e.before(status, head, true, h.s.begins(now))
+		e.before(status, head, true, now)
 		return
 	}
 	e.status, e.answerStart, e.answerHead, e.encoding = status, now, head, strings.Join(encodings, ",")

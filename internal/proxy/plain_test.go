@@ -104,9 +104,8 @@ func TestRequestsAfterOddOnesReachTheirOwnHost(t *testing.T) {
 	}
 }
 
-// curl takes the last length and goes on. Nothing else comes from the target.
-// The client has seen the end of such an answer, so what the first target still sends would be the
-// answer of the second one for it.
+// curl takes the last length and goes on. The client has seen the end of such an answer, so what the
+// first target still sends would be the answer of the second one for it.
 func TestNoTargetAnswersForTheNext(t *testing.T) {
 	const twice = "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nContent-Length: 1\r\n\r\na"
 	for _, test := range []struct {
@@ -151,7 +150,8 @@ func TestNoTargetAnswersForTheNext(t *testing.T) {
 			t.Errorf("%v: %s", test, got)
 		}
 		c.Close()
-		if found := r.entries(test.entries); !strings.Contains(found[0].note, test.note) || found[test.entries-1].path != "/2" {
+		// The entry of an interim answer comes before that of its request.
+		if found := r.entries(test.entries); !strings.Contains(found[test.entries-2].note, test.note) || found[test.entries-1].path != "/2" {
 			t.Errorf("%v: %+v", test, found)
 		}
 	}
@@ -510,22 +510,30 @@ func TestASlowClientThatStopsSendingGetsTheWholeAnswer(t *testing.T) {
 
 func TestAfterARefusalTheNextRequestReachesItsOwnHost(t *testing.T) {
 	const head, refusal = "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n"
-	refusing := raw(t, func(c *net.TCPConn) {
-		read(t, c, len("POST / HTTP/1.1\r\n"+head))
-		fmt.Fprint(c, refusal)
-		if more, _ := io.ReadAll(c); len(more) > 0 {
+	for i, late := range []string{"", "hello"} { // Go sends the body all the same
+		got := make(chan string, 1)
+		refusing := raw(t, func(c *net.TCPConn) {
+			read(t, c, len("POST / HTTP/1.1\r\n"+head))
+			fmt.Fprint(c, refusal)
+			more, _ := io.ReadAll(c)
+			got <- string(more)
+		})
+		r := start(t)
+		c := r.dial()
+		fmt.Fprintf(c, "POST http://%s/ HTTP/1.1\r\n%s%s", refusing, credentials, head)
+		read(t, c, len(refusal))
+		fmt.Fprint(c, late)
+		fmt.Fprintf(c, "GET http://%s/next HTTP/1.1\r\nHost: b\r\n%s\r\n", answering(t, "b"), credentials)
+		if answer := bodies(t, c, 1); answer != "b/next" {
+			t.Errorf("%q: %q", late, answer)
+		}
+		if more := <-got; more != late {
 			t.Errorf("the target that refused also got %q", more)
 		}
-	})
-	r := start(t)
-	c := r.dial()
-	fmt.Fprintf(c, "POST http://%s/ HTTP/1.1\r\n%s%s", refusing, credentials, head)
-	read(t, c, len(refusal))
-	fmt.Fprintf(c, "GET http://%s/next HTTP/1.1\r\nHost: b\r\n%s\r\n", answering(t, "b"), credentials)
-	if got := bodies(t, c, 1); got != "b/next" {
-		t.Errorf("%q", got)
+		if e := r.entries(2 + i)[1+i]; e.path != "/next" || e.status != 200 || e.note != "" {
+			t.Errorf("%q: %+v", late, e)
+		}
 	}
-	r.entries(2)
 }
 
 func TestAfterTheStopNothingIsSentUnrecorded(t *testing.T) {
@@ -584,7 +592,7 @@ func TestAClientThatStopsWithinABodyGetsItsAnswer(t *testing.T) {
 		fmt.Fprint(c, "HTTP/1.1 400 Bad\r\nContent-Length: 3\r\n\r\nbad")
 	})
 	r := start(t)
-	for _, rest := range []string{"Content-Length: 100\r\n\r\nabc", "Transfer-Encoding: chunked\r\n\r\nzz\r\nabc", "Transfer-Encoding: chunked\r\n\r\n5\r\nab"} {
+	for _, rest := range []string{"Content-Length: 100\r\n\r\nabc", "Transfer-Encoding: chunked\r\n\r\nzz\r\nabc", "Transfer-Encoding: chunked\r\n\r\n5\r\nab", "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n"} {
 		plain, tunnel := r.dial(), r.tunnel(address)
 		fmt.Fprintf(plain, "POST http://%s/ HTTP/1.1\r\n%s", address, rest)
 		fmt.Fprintf(tunnel, "POST / HTTP/1.1\r\n%s", rest)
@@ -595,7 +603,7 @@ func TestAClientThatStopsWithinABodyGetsItsAnswer(t *testing.T) {
 			}
 		}
 	}
-	for _, e := range r.entries(6) {
+	for _, e := range r.entries(8) {
 		note := noteBroken
 		if strings.Contains(string(e.request), "zz") { // nobody can say where it ends
 			note = ""

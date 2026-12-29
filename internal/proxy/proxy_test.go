@@ -446,6 +446,26 @@ func TestMoreAnswersThanRequests(t *testing.T) {
 	}
 }
 
+// Ruby and curl go on without a body that was refused. The request can come in pieces.
+func TestAfterARefusalTheNextRequestIsNoBody(t *testing.T) {
+	const refusal = "HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n"
+	for _, length := range []string{"Content-Length: 99", "Transfer-Encoding: chunked"} {
+		for _, pieces := range [][]string{{"GET /2 HTTP/1.1\r\n\r\n"}, {"GET /", "2 HTTP/1.1\r\n", "\r\n"}, {"\r\nDELETE /2 b HTTP/1.1\r\n\r\n"}, {"OPTIONS * HTTP/1.1\r\n\r\n"}, {"GET  /2 HTTP/1.1\r\n\r\n"}} {
+			if len(length) < 20 && strings.HasPrefix(pieces[0], "GET  ") {
+				continue // this can only be a body
+			}
+			turns := []string{"POST /1 HTTP/1.1\r\nExpect: 100-continue\r\n" + length + "\r\n\r\n", refusal}
+			for _, piece := range pieces {
+				turns = append(turns, piece, "")
+			}
+			found := recorded(t, nil, append(turns, "", refusal, "GET /3 HTTP/1.1\r\n\r\n", refusal)...)
+			if len(found) != 3 || found[0].path != "/1" || !strings.HasSuffix(strings.Join(pieces, ""), string(found[1].head)) || found[1].status != 401 || len(found[1].notes) > 0 || found[2].path != "/3" || found[2].status != 401 {
+				t.Errorf("%s %q: %+v", length, pieces, found)
+			}
+		}
+	}
+}
+
 func TestRefusedBodyDoesNotSwallowTheNextRequest(t *testing.T) {
 	const first = "POST /1 HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 9\r\n\r\n"
 	const second = "GET /2 HTTP/1.1\r\n\r\n"
@@ -464,6 +484,47 @@ func TestRefusedBodyDoesNotSwallowTheNextRequest(t *testing.T) {
 	read(t, c, len(answer))
 	if found := r.entries(2); found[0].path != "/1" || found[0].note != noteIncomplete || found[1].path != "/2" || found[1].status != 417 || found[1].note != "" {
 		t.Errorf("%+v", found)
+	}
+}
+
+// Go sends a body that the target has refused all the same.
+func TestABodyAfterItsRefusalIsNoRequest(t *testing.T) {
+	const next, refusal = "GET /2 HTTP/1.1\r\n\r\n", "HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n"
+	for _, test := range []struct {
+		length string
+		pieces []string
+	}{
+		{"Content-Length: 10", []string{"0123456789"}},
+		{"Content-Length: 10", []string{"01234"}}, // the client leaves within it
+		{"Content-Length: 21", []string{"0", "GET / HTTP/1.1\r\n\r\nab"}},
+		{"Content-Length: 10", []string{"\r\n{\"a\": 1}"}},
+		{"Transfer-Encoding: chunked", []string{"a\r\n01234", "56789\r\n0\r\n\r\n"}},
+	} {
+		t.Run(fmt.Sprintf("%.6q", test.pieces), func(t *testing.T) {
+			turns := []string{"POST /1?a HTTP/1.1\r\nExpect: 100-continue\r\n" + test.length + "\r\n\r\n", refusal}
+			for _, piece := range test.pieces {
+				turns = append(turns, piece, "")
+			}
+			body, entries, notes := strings.Join(test.pieces, ""), 3, []string{noteLateBody}
+			if body == "01234" {
+				entries, notes = 2, []string{noteLateBody, noteTargetLeft, noteIncomplete}
+			} else {
+				turns = append(turns, next[:5], "", next[5:], refusal)
+			}
+			found := recorded(t, nil, turns...)
+			if len(found) != entries {
+				t.Fatalf("%+v", found)
+			}
+			if e := found[0]; e.method != "POST" || e.status != 401 || !slices.Equal(e.notes, []string{noteIncomplete}) {
+				t.Errorf("%+v", e)
+			}
+			if e := found[1]; e.method != "" || e.path != "/1?a" || e.status != 0 || len(e.head) > 0 || string(e.request.data) != body || !slices.Equal(e.notes, notes) || !found[0].created.Before(e.created) {
+				t.Errorf("%+v", e)
+			}
+			if e := found[entries-1]; entries == 3 && (e.method != "GET" || e.path != "/2" || e.status != 401 || len(e.notes) > 0 || !found[1].created.Before(e.created)) {
+				t.Errorf("%+v", e)
+			}
+		})
 	}
 }
 
@@ -758,13 +819,16 @@ func TestAStopEndsAHandshakeOfOpenSSL(t *testing.T) {
 		t.Skip("no OpenSSL here")
 	}
 	silent := raw(t, func(c *net.TCPConn) {
-		_, _ = c.Read(make([]byte, 1000))
+		if n, _ := c.Read(make([]byte, 1000)); n == 0 {
+			return // the connection before that of OpenSSL
+		}
 		_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM) // would end this test, too
 		_, _ = io.Copy(io.Discard, c)
 	})
 	begun := time.Now()
-	if _, _, err := newProxy(nil, nil, 0).openSSL(silent, &tls.ClientHelloInfo{}); err == nil || !strings.Contains(err.Error(), "stopped within the handshake") || time.Since(begun) > connectTime/2 {
-		t.Errorf("%v after %v", err, time.Since(begun))
+	found, entries := sentTo(t, silent, true, "GET / HTTP/1.1\r\n\r\n", connectTime, func(p *proxy) { p.old.Store(silent, true) })
+	if found.Error != "TLS with the target failed: OpenSSL: stopped within the handshake" || found.Stopped != syscall.SIGTERM || len(entries) != 1 || time.Since(begun) > connectTime/2 {
+		t.Errorf("%+v after %v", found, time.Since(begun))
 	}
 }
 

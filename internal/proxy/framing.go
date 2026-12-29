@@ -126,8 +126,10 @@ func (f *framing) endOfLine(line []byte) bool {
 			f.done = true
 			break
 		}
+		if len(f.trailer)+len(line) > headLimit {
+			return false
+		}
 		f.trailer = append(f.trailer, line...)
-		return len(f.trailer) <= headLimit
 	case chunkSize:
 		size, _, _ := strings.Cut(text, ";")
 		n, err := strconv.ParseInt(strings.TrimSpace(size), 16, strconv.IntSize)
@@ -166,19 +168,26 @@ func headEnd(head []byte, from int) int {
 // read it all the same.
 func values(head []byte, name string) []string {
 	var found []string
+	var value []byte // a buffer of its own: a header can go on for hundreds of thousands of lines
 	ours := false
 	_, lines, _ := bytes.Cut(head, []byte("\n"))
 	for line := range bytes.SplitSeq(lines, []byte("\n")) {
 		if goesOn(line) {
 			if ours {
-				found[len(found)-1] = strings.TrimSpace(found[len(found)-1] + " " + string(bytes.TrimSpace(line)))
+				value = bytes.TrimSpace(append(append(value, ' '), bytes.TrimSpace(line)...))
 			}
 			continue
 		}
-		key, value, ok := bytes.Cut(line, []byte(":"))
-		if ours = ok && strings.EqualFold(string(bytes.TrimSpace(key)), name); ours {
-			found = append(found, string(bytes.TrimSuffix(bytes.TrimLeft(value, " \t"), []byte("\r"))))
+		if ours {
+			found = append(found, string(value))
 		}
+		key, rest, ok := bytes.Cut(line, []byte(":"))
+		if ours = ok && strings.EqualFold(string(bytes.TrimSpace(key)), name); ours {
+			value = append(value[:0], bytes.TrimSuffix(bytes.TrimLeft(rest, " \t"), []byte("\r"))...)
+		}
+	}
+	if ours {
+		found = append(found, string(value))
 	}
 	return found
 }
@@ -329,7 +338,8 @@ func responseFraming(head []byte, status int, method string) framing {
 	if !differ(encodings, "identity") {
 		encodings = nil
 	}
-	sure, plain := hasOneStatus(head), isPlain(head) && status != 205 // after a 205, curl and browsers read no body
+	// After a 205, curl and browsers read no body.
+	sure, plain := hasOneStatus(head), isPlain(head) && (status != 205 || ok && n == 0)
 	switch {
 	case method == "HEAD" || sure && (status == 204 || status == 304 || status < 200):
 		// Python reads chunks here all the same, unless it has sent HEAD.

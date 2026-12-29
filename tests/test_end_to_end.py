@@ -38,6 +38,10 @@ class _Shop(BaseHTTPRequestHandler):
         sent = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         said = {"path": self.path, "body": sent, "user": self.headers.get("X-User", "")}
         body = json.dumps(said).encode()
+        if self.path == "/early":
+            self.send_response_only(103)
+            self.send_header("Link", "</style.css>; rel=preload")
+            self.end_headers()
         self.send_response(404 if self.path.startswith("/nothing") else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -45,6 +49,13 @@ class _Shop(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     do_POST = do_PUT = do_GET  # noqa: N815
+
+    def handle_expect_100(self) -> bool:
+        self.send_response(401)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        self.rfile.read(int(self.headers["Content-Length"]))
+        return False
 
     def log_message(self, *_: Any) -> None:
         pass
@@ -330,6 +341,38 @@ def test_a_request_recorded_in_part_is_not_repeated(proxy: Running, shop: int) -
             owlpellet.repeat_request(4, changes)
 
 
+def test_a_body_that_came_after_its_refusal_is_no_request(proxy: Running, shop: int) -> None:
+    """Go sends it all the same. With an empty line in it, it can look like a whole request."""
+    body = b"--x\r\nA: b\r\n\r\nc"
+    head = f"POST http://127.0.0.1:{shop}/upload HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n"
+    with socket.create_connection(("127.0.0.1", proxy.port), timeout=20) as client:
+        client.sendall(f"{head}Content-Length: {len(body)}\r\n\r\n".encode())
+        assert client.recv(999).startswith(b"HTTP/1.1 401 ")
+        client.sendall(body)
+    _recorded(2)
+    late, refused = (row.request.id for row in owlpellet.list_requests().rows)
+    assert owlpellet.view_request(late).request_raw == body
+    for changes in ({}, {"body": "new"}):
+        with pytest.raises(owlpellet.ProxyError, match="has no request: the body of a request"):
+            owlpellet.repeat_request(late, changes)
+    with pytest.raises(owlpellet.ProxyError, match="not complete"):
+        owlpellet.repeat_request(refused)
+
+
+def test_an_interim_answer_is_not_in_the_way(proxy: Running, shop: int) -> None:
+    _browse(proxy, shop, "/early")
+    _recorded(2)
+    newest, interim = (row.request.id for row in owlpellet.list_requests().rows)
+    assert [row.request.id for row in owlpellet.list_requests("method=GET").rows] == [newest]
+    replay = owlpellet.repeat_request(newest)
+    assert _body(replay)["path"] == "/early"
+    assert replay.note == "the target sent an interim answer first, see the history entry 4"
+    seen = owlpellet.view_request(interim)
+    assert (seen.response_raw or b"").startswith(b"HTTP/1.1 103 ")
+    with pytest.raises(owlpellet.ProxyError, match="has no request: an interim answer, the real"):
+        owlpellet.repeat_request(interim)
+
+
 def test_a_restarted_proxy_continues_the_history(
     tmp_path: Path, program: Path, shop: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -448,6 +491,37 @@ def test_a_sender_that_fails_is_no_answer(
     monkeypatch.setattr(api, "_SENDER_SECONDS", 0.5)
     with pytest.raises(owlpellet.ProxyError, match=problem):
         owlpellet.send_request(b"GET /", host="a", port=80, is_tls=False)
+
+
+def test_a_stopped_send_says_what_happened_and_ends_by_the_signal(
+    proxy: Running, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With another end, a loop of the shell that runs it would go on."""
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        command = [proxy.environment["OWLPELLET_PROXY"], "send", "-history", str(proxy.history)]
+        command += ["-target", f"127.0.0.1:{silent.getsockname()[1]}"]
+        with subprocess.Popen(  # noqa: S603
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        ) as sender:
+            assert sender.stdin is not None
+            assert sender.stdout is not None
+            sender.stdin.write(b"GET /open HTTP/1.1\r\n\r\n")
+            sender.stdin.close()
+            target, _ = silent.accept()
+            assert target.recv(100)
+            sender.send_signal(signal.SIGTERM)
+            said = sender.stdout.read()
+        target.close()
+    assert sender.returncode == -signal.SIGTERM
+
+    stopped = tmp_path / "sender"
+    stopped.write_text(f"#!/bin/sh\necho '{said.decode().strip()}'\nkill -TERM $$\n")
+    stopped.chmod(0o700)
+    monkeypatch.setenv("OWLPELLET_PROXY", str(stopped))
+    outcome = owlpellet.send_request(b"GET /", host="a", port=80, is_tls=False)
+    assert not outcome.ok
+    assert (outcome.error or "").startswith("stopped before the answer was complete")
+    assert owlpellet.view_request(outcome.request_id or "").request.path == "/open"
 
 
 def test_nothing_is_sent_to_the_proxy_itself(proxy: Running) -> None:

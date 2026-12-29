@@ -111,6 +111,8 @@ _SHORT_INFO = _INFO.replace(
         for name in ("path", "query")
     ),
 )
+# The entry of an interim answer, such as 103, has no method.
+_IS_REQUEST = "protocol != 'websocket' AND method != ''"
 # Never NULL, or requests without an answer would drop out between two pages.
 _SORT_KEYS: dict[SortBy, str] = {
     "timestamp": "created_at",
@@ -427,7 +429,7 @@ class HistoryStore:
         newest = self._db.execute(
             "SELECT id, method, path, query, status, response_length, "  # noqa: S608  # nosec B608
             f"substr(request_raw, 1, {RAW_LIMIT}) FROM exchanges WHERE id IN (SELECT id "
-            f"FROM exchanges WHERE protocol != 'websocket' AND {where} "
+            f"FROM exchanges WHERE {_IS_REQUEST} AND {where} "
             f"ORDER BY {'+' * few}created_at DESC, id DESC LIMIT 200) "
             "ORDER BY created_at DESC, id DESC",
             values,
@@ -442,8 +444,8 @@ class HistoryStore:
             condition, more = self._scope_condition(scope_id)
             where, values = f"{where} AND {condition}", [*values, *more]
         source = (
-            "SELECT host, port, is_tls, method, path, status, 1 AS hits, id AS newest "
-            "FROM exchanges WHERE protocol != 'websocket' AND method != ''"
+            "SELECT host, port, is_tls, method, path, status, 1 AS hits, id AS newest "  # noqa: S608  # nosec B608
+            f"FROM exchanges WHERE {_IS_REQUEST}"
         )
         if self._has_index():
             indexed = (

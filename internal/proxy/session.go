@@ -60,7 +60,7 @@ type exchange struct {
 
 // Most interim answers only say that the client may send the body. A second one says nothing more,
 // but Perl's LWP takes it for the real one.
-var onlyContinue = regexp.MustCompile(`(?i)^HTTP/\d\S* 100(?: (?:Continue)?)?\r?\n\r?\n$`)
+var onlyContinue = regexp.MustCompile(`(?i)^HTTP/\d\S* 100(?: (?:Continue)?)?\r?\n(?:Content-Length: *0\r?\n)?\r?\n$`)
 
 // before keeps an answer that came before the real one: curl can show it, and Python takes any
 // but 100 for the real one. If it is not clear where it ends, some clients saw a real one in it.
@@ -71,8 +71,10 @@ func (e *exchange) before(status int, head []byte, clear bool, now time.Time) {
 	case !again && onlyContinue.Match(head):
 		return
 	case first == nil:
-		e.interim = &exchange{protocol: e.protocol, method: e.method, path: e.path, created: now, requestDone: true,
-			pushed: e.pushed, answerStart: now, answerEnd: now, status: status, answerHead: head}
+		// Only the entry of the real answer has the request. This one has no method, so that nobody
+		// takes it for a request, and is listed as the older one.
+		e.interim = &exchange{protocol: e.protocol, path: e.path, created: e.created.Add(-time.Microsecond),
+			requestDone: true, pushed: e.pushed, answerStart: now, answerEnd: now, status: status, answerHead: head}
 	case len(first.answer.data) < headLimit:
 		first.answer.add(head)
 	default:
@@ -268,6 +270,7 @@ const (
 	noteEnds       = "clients may see different ends of this answer"
 	noteGoesOn     = "the end of the answer is not clear, it was taken to be where the client sent its next request"
 	noteInterim    = "an interim answer, the real one to this request has an entry of its own"
+	noteLateBody   = "the body of a request that the target had already refused, the request has an entry of its own" // also in backend.py
 
 	// With one of these, why_not_repeatable in python/owlpellet/backend.py refuses to send a
 	// request again, as a part of it is missing in the history.
@@ -299,8 +302,22 @@ type http1 struct {
 
 	answers int // complete ones
 
+	// For the body of a request that the target refused before it came: Go sends it all the same,
+	// while curl can go on with the next request. requestBody still says where it ends.
+	refused *exchange
+
 	early []byte // what the target sent before the client said anything
 	begun bool
+}
+
+// nextRequest is only the beginning of a request line, as the rest can come later.
+var nextRequest = regexp.MustCompile(`^[\r\n]*[A-Z][A-Z-]* (?:/|http|\* HTTP/)`)
+
+// isLate tells the body of a refused request from the next request.
+func (h *http1) isLate(p []byte) bool {
+	body := h.requestBody // a copy, only to see whether p can be a part of it
+	body.take(p, func([]byte) {})
+	return body.kind != untilClose && !nextRequest.Match(p)
 }
 
 func (h *http1) fromClient(p []byte, now time.Time) {
@@ -312,6 +329,12 @@ func (h *http1) fromClient(p []byte, now time.Time) {
 		}
 	}
 	for len(p) > 0 {
+		if late := h.refused; late != nil {
+			if h.refused = nil; h.isLate(p) {
+				late.created = h.s.begins(now)
+				h.sending = late
+			}
+		}
 		if h.sending == nil {
 			if p[0] == '\r' || p[0] == '\n' {
 				p = p[1:]
@@ -502,7 +525,7 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 		if sure && status >= 100 && status < 200 && !changes && len(h.waiting) > 0 {
 			clear := isPlain(head) && hasNoBody(head)
 			e.expects, h.taken = e.expects && status != 100, status != 100 || !clear || e.early
-			e.before(status, head, clear, h.s.begins(now))
+			e.before(status, head, clear, now)
 			e.answerStart, h.answering = time.Time{}, nil // the real answer still comes
 			continue
 		}
@@ -528,9 +551,11 @@ func (h *http1) answerEnded(now time.Time) {
 	e.trailer = h.answerBody.trailer
 	h.remove(e)
 	if e == h.sending && e.expects && e.status >= 300 && len(e.request.data) == 0 {
-		// Refused before the body was sent: what comes next is a new request. After a
-		// success, clients still send the body.
-		e.notes = append(e.notes, noteIncomplete)
+		// Refused before the body was sent. After a success, all clients still send it.
+		if !e.broken {
+			e.notes = append(e.notes, noteIncomplete)
+			h.refused = &exchange{protocol: e.protocol, path: e.path, answerDone: true, notes: []string{noteLateBody}}
+		}
 		h.requestEnded(e.answerStart)
 		return
 	}

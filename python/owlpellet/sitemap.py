@@ -75,8 +75,10 @@ def _statuses(text: str | None) -> list[int]:
 
 
 def _missing(endpoint: Endpoint) -> bool:
-    """Whether nothing was ever found there, as with most guesses of a path scanner."""
-    return _statuses(endpoint[7]) in ([], [404])
+    """Whether nothing was ever found there, as with most guesses of a path scanner. An interim
+    answer, such as 103, says nothing about that."""
+    found = [status for status in _statuses(endpoint[7]) if status >= 200 or status == 101]
+    return found in ([], [404])
 
 
 def _place(endpoint: Endpoint) -> Place:

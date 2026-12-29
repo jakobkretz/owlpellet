@@ -201,7 +201,7 @@ def send_request(
         raise ProxyError(f"The sender {command[0]} cannot be started: {exc.strerror}") from exc
     except subprocess.TimeoutExpired as exc:
         raise ProxyError("The sender did not end. The request may have reached the target") from exc
-    if done.returncode != 0:
+    if not done.stdout.endswith(b"\n"):  # else it says what happened, also when a signal ended it
         said = done.stderr.decode("utf-8", "replace").strip()[-500:]
         raise ProxyError(f"The sender failed: {said}")
     found = json.loads(done.stdout)

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -40,6 +41,9 @@ type Outcome struct {
 	Note      string `json:"note,omitempty"`
 	ElapsedMS int64  `json:"elapsed_ms"`
 	Response  []byte `json:"response,omitempty"`
+	// Stopped is the signal that came before the entry was stored, if one did. It has not ended
+	// the program yet.
+	Stopped os.Signal `json:"-"`
 }
 
 // SendOptions say where a request goes and where it is recorded.
@@ -89,6 +93,7 @@ func Send(request []byte, options SendOptions) (Outcome, error) {
 		return Outcome{}, err
 	}
 	found.ElapsedMS = elapsed.Milliseconds()
+	found.Stopped = release()
 	return found, nil
 }
 
@@ -101,7 +106,7 @@ func newCollector() *recorder {
 // with the number of those that were left out.
 func keep(db *sql.DB, exchanges []finished, left int, from origin) (Outcome, error) {
 	var found Outcome
-	var more []string
+	var notes, interim, more []string
 	for i, e := range exchanges {
 		row := e.safeRow()
 		row[columnSource] = "replay"
@@ -112,31 +117,39 @@ func keep(db *sql.DB, exchanges []finished, left int, from origin) (Outcome, err
 		}
 		id := ids[0]
 		if i > 0 {
-			more = append(more, fmt.Sprint(id))
+			if slices.Contains(e.notes, noteInterim) {
+				interim = append(interim, fmt.Sprint(id))
+			} else {
+				more = append(more, fmt.Sprint(id))
+			}
 			continue
 		}
 		found.ID = id
 		problem, _ := row[columnError].(string)
-		if response, ok := row[columnResponse].([]byte); ok {
-			found.Response, found.Note = response, problem
-		} else {
+		answered := false
+		if found.Response, answered = row[columnResponse].([]byte); !answered {
 			found.Error = cmp.Or(problem, "the target gave no answer")
+		} else if problem != "" {
+			notes = append(notes, problem)
 		}
+	}
+	if len(interim) > 0 {
+		notes = append(notes, "the target sent an interim answer first, see the history entry "+strings.Join(interim, " and "))
 	}
 	if len(more) > 0 {
-		note := "more than one exchange happened on this connection, see the history entries " + strings.Join(more, ", ")
-		if left > 0 {
-			note += fmt.Sprintf("; %d more were not recorded", left)
-		}
-		found.Note = strings.TrimPrefix(found.Note+"; "+note, "; ")
+		notes = append(notes, "more than one exchange happened on this connection, see the history entries "+strings.Join(more, ", "))
 	}
+	if left > 0 {
+		notes = append(notes, fmt.Sprintf("%d more were not recorded", left))
+	}
+	found.Note = strings.Join(notes, "; ")
 	return found, nil
 }
 
 // send sends the request as it is and returns what happened, the exchange itself first, and
 // how many exchanges were left out. The time ends with the answer. Nobody can stop the program
 // until release is called: the target may have the request, so it gets an entry first.
-func (p *proxy) send(host string, port int, isTLS bool, request []byte, limit time.Duration) (exchanges []finished, left int, elapsed time.Duration, release func()) {
+func (p *proxy) send(host string, port int, isTLS bool, request []byte, limit time.Duration) (exchanges []finished, left int, elapsed time.Duration, release func() os.Signal) {
 	var collecting sync.WaitGroup
 	collecting.Go(func() {
 		for e := range p.out.finished {
@@ -162,13 +175,15 @@ func (p *proxy) send(host string, port int, isTLS bool, request []byte, limit ti
 }
 
 // exchange calls differs with everything that did not reach the target as it is written.
-func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limit time.Duration, differs func(string)) (elapsed time.Duration, release func()) {
+func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limit time.Duration, differs func(string)) (elapsed time.Duration, release func() os.Signal) {
 	begun := time.Now()
 	conn, protocol, err := p.open(host, port, isTLS, wantsHTTP2(request))
 	s := p.out.session("", host, port, isTLS)
 	if err != nil {
 		s.unread(request, begun, err.Error())
-		return time.Since(begun), func() {}
+		var by stoppedBy
+		_ = errors.As(err, &by)
+		return time.Since(begun), func() os.Signal { return by.Signal }
 	}
 	defer conn.Close()
 	begun = time.Now()
@@ -191,7 +206,7 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 	}
 	if protocol == "h2" {
 		next := newHTTP2(s)
-		next.client.skip = len(preface)
+		next.noPush = true
 		s.reader = next
 		err = sendHTTP2(&watched{conn, s}, request, isTLS, differs)
 		elapsed = time.Since(begun)
@@ -269,7 +284,7 @@ func (p *proxy) open(host string, port int, isTLS, two bool) (halfCloser, string
 	return p.secure(target, p.address(target, host, port), hello)
 }
 
-// watched shows a session what is written to and read from a target.
+// watched shows a session what is read from a target.
 type watched struct {
 	halfCloser
 	s *session
@@ -281,11 +296,6 @@ func (w *watched) Read(b []byte) (int, error) {
 		w.s.see(false, b[:n])
 	}
 	return n, err
-}
-
-func (w *watched) Write(b []byte) (int, error) {
-	w.s.see(true, b)
-	return w.halfCloser.Write(b)
 }
 
 // readAnswers reads until every request has an answer. It ends with io.EOF when the target
@@ -359,8 +369,16 @@ func requestFieldsOf(head []byte, scheme string, differs func(string)) []hpack.H
 	}, others...)
 }
 
+// seen shows a session what a client writes.
+type seen struct{ s *session }
+
+func (w seen) Write(b []byte) (int, error) {
+	w.s.see(true, b)
+	return len(b), nil
+}
+
 // sendHTTP2 sends the request as the only stream of a connection and reads its answer.
-func sendHTTP2(conn io.ReadWriter, request []byte, isTLS bool, differs func(string)) error {
+func sendHTTP2(conn *watched, request []byte, isTLS bool, differs func(string)) error {
 	const stream, window = 1, 1 << 30
 	head, body := request, []byte(nil)
 	if end := headEnd(request, 0); end >= 0 {
@@ -377,35 +395,49 @@ func sendHTTP2(conn io.ReadWriter, request []byte, isTLS bool, differs func(stri
 			return err
 		}
 	}
-	if _, err := io.WriteString(conn, preface); err != nil {
-		return err
-	}
-	framer := framing2.NewFramer(conn, conn)
-	framer.SetMaxReadFrameSize(1<<24 - 1)
-	if err := errors.Join(
-		framer.WriteSettings(framing2.Setting{ID: framing2.SettingEnablePush, Val: 0}, framing2.Setting{ID: framing2.SettingInitialWindowSize, Val: window}),
-		framer.WriteWindowUpdate(0, window),
-	); err != nil {
-		return err
-	}
 	size := 16384
-	part := block.Next(size)
-	err := framer.WriteHeaders(framing2.HeadersFrameParam{StreamID: stream, BlockFragment: part, EndStream: len(body) == 0, EndHeaders: block.Len() == 0})
-	for err == nil && block.Len() > 0 {
-		part = block.Next(size)
-		err = framer.WriteContinuation(stream, block.Len() == 0, part)
+	writeFields := func(framer *framing2.Framer) (err error) {
+		for i, part := range slices.Collect(slices.Chunk(block.Bytes(), size)) {
+			last := (i+1)*size >= block.Len()
+			if i == 0 {
+				err = framer.WriteHeaders(framing2.HeadersFrameParam{StreamID: stream, BlockFragment: part, EndStream: len(body) == 0, EndHeaders: last})
+			} else if err == nil {
+				err = framer.WriteContinuation(stream, last, part)
+			}
+		}
+		return err
+	}
+	// The entry holds all of the request, whatever the target takes of it.
+	entry := framing2.NewFramer(seen{conn.s}, nil)
+	err := writeFields(entry)
+	for rest := body; err == nil && len(rest) > 0; {
+		n := min(len(rest), size)
+		err = entry.WriteData(stream, n == len(rest), rest[:n])
+		rest = rest[n:]
 	}
 	if err != nil {
 		return err
 	}
-	// What the target lets us send: on the connection, on the stream, and for new streams.
-	all, one, initial := int64(65535), int64(65535), int64(65535)
 	whole := len(body)
 	defer func() {
 		if len(body) > 0 {
 			differs(fmt.Sprintf("only the first %d of the %d bytes of the body were sent", whole-len(body), whole))
 		}
 	}()
+	if _, err := io.WriteString(conn, preface); err != nil {
+		return err
+	}
+	framer := framing2.NewFramer(conn, conn)
+	framer.SetMaxReadFrameSize(1<<24 - 1)
+	if err := cmp.Or(
+		framer.WriteSettings(framing2.Setting{ID: framing2.SettingEnablePush, Val: 0}, framing2.Setting{ID: framing2.SettingInitialWindowSize, Val: window}),
+		framer.WriteWindowUpdate(0, window),
+		writeFields(framer),
+	); err != nil {
+		return err
+	}
+	// What the target lets us send: on the connection, on the stream, and for new streams.
+	all, one, initial := int64(65535), int64(65535), int64(65535)
 	ends, stopped := false, false // whether the header fields of the answer are the end of it, and whether the target takes no more
 	for {
 		for !stopped && len(body) > 0 && all > 0 && one > 0 {

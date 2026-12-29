@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -182,6 +183,9 @@ func TestALineThatGoesOnIsNoHeaderOfItsOwn(t *testing.T) {
 	if a, b := values(head, "a"), values(head, "b"); !slices.Equal(a, []string{"1 2 B: 3", "5"}) || !slices.Equal(b, []string{"4"}) {
 		t.Errorf("%q %q", a, b)
 	}
+	if cut := values([]byte("GET / HTTP/1.1\r\nA: 1\r\n 2"), "a"); !slices.Equal(cut, []string{"1 2"}) {
+		t.Errorf("%q", cut)
+	}
 }
 
 // Browsers take the length and go on after it. curl, Python and Go read to the end.
@@ -224,6 +228,7 @@ func TestAClientThatGoesOnHasSeenTheEnd(t *testing.T) {
 		"200 OK\r\n" + length + ": 99999\r\nX: y\r\n\t\r\nfirst: 1\r\n\r\n":         true,
 		"200 OK\r\n" + length + ": 5\r\n\rX: y\r\nfirst":                            true,
 		"205 Reset Content\r\n" + length + ": 99999\r\n\r\n":                        true,
+		"205 Reset Content\r\n" + length + ": 0\r\n\r\n":                            false,
 		"205 Reset Content\r\n" + chunks:                                            true,
 		"200 OK\r\n X: y\r\n" + length + ": 99999\r\n\r\nfirst":                     true,
 		"205 Reset Content\r\nX: y\r\n\r\n":                                         true,
@@ -339,7 +344,7 @@ func TestWhatIsNoSizeOfAChunkIsContent(t *testing.T) {
 	}
 }
 
-// curl and Python show it as a part of the answer before: they do not read this length.
+// curl can show an interim answer, and Python takes any but 100 for the real one.
 func TestAnInterimAnswerIsNotLost(t *testing.T) {
 	const early, ok = "HTTP/1.1 103 Early Hints\r\nX: s3cr3t\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n"
 	const goOn, goOnToo = "HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 100 Continue\r\nX: s3cr3t\r\n\r\n"
@@ -372,6 +377,7 @@ func TestAnInterimAnswerIsNotLost(t *testing.T) {
 		turns   []string
 	}{
 		{"", false, []string{one, goOn, two, ok + "1" + ok + "2"}},
+		{"", false, []string{one, "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n", two, ok + "1" + ok + "2"}}, // from Java
 		{goOnToo, false, []string{one, goOnToo, two, ok + "1" + ok + "2"}},
 		{early, false, []string{one, early + ok + "1", two, "", three, ok + "2" + ok + "3"}},
 		{early + goOn + early, false, []string{one + two, early + goOn + early, three, ok + "1" + ok + "2" + ok + "3"}},
@@ -385,7 +391,7 @@ func TestAnInterimAnswerIsNotLost(t *testing.T) {
 	} {
 		found := recorded(t, nil, test.turns...)
 		if first := found[0]; test.interim != "" {
-			if string(first.answerHead)+string(first.answer.data) != test.interim || first.status != statusOf(first.answerHead) || first.path != "/1" || len(first.head) > 0 || !slices.Equal(first.notes, []string{noteInterim}) {
+			if string(first.answerHead)+string(first.answer.data) != test.interim || first.status != statusOf(first.answerHead) || first.path != "/1" || first.method != "" || len(first.head) > 0 || !slices.Equal(first.notes, []string{noteInterim}) || !first.created.Before(found[1].created) {
 				t.Errorf("%d: %+v", i, first)
 			}
 			found = found[1:]
@@ -399,7 +405,7 @@ func TestAnInterimAnswerIsNotLost(t *testing.T) {
 	for interim, notes := range map[string][]string{
 		"HTTP/1.1 100 Go\r\n \r\nHTTP/1.1 200 OK\r\nContent-Length: 38\r\n\r\n": {noteEnds, noteInterim},
 		"HTTP/1.1 199 X\r\nContent-Length: 38\r\n\r\n":                          {noteEnds, noteInterim}, "HTTP/1.1 199 X\r\nTransfer-Encoding: chunked\r\n\r\n": {noteEnds, noteInterim},
-		"HTTP/1.1 100 Go\r\nContent-Length: 0\r\n\r\n": {noteInterim},
+		"HTTP/1.1 100 Go\r\nContent-Length: 0\r\n\r\n": {noteInterim}, "HTTP/1.1 100 Continue\r\nContent-Length: 38\r\n\r\n": {noteEnds, noteInterim},
 	} {
 		if found := recorded(t, nil, one, interim+ok); len(found) != 2 || !slices.Equal(found[0].notes, notes) {
 			t.Errorf("%q: %+v", interim, found)
@@ -419,7 +425,7 @@ func TestAnInterimAnswerOverHTTP2IsNotLost(t *testing.T) {
 	early := frame(frameHeaders, flagEndHeaders, 1, fields(":status", "103", "x", "s3cr3t"))
 	answer := frame(frameHeaders, flagEndHeaders|flagEndStream, 1, fields(":status", "200"))
 	found := recorded(t, http2Reader, asked, early+answer)
-	if len(found) != 2 || found[0].status != 103 || !bytes.Contains(found[0].answerHead, []byte("x: s3cr3t\r\n")) || !slices.Equal(found[0].notes, []string{noteInterim}) || found[1].status != 200 || len(found[1].notes) > 0 {
+	if len(found) != 2 || found[0].status != 103 || !bytes.Contains(found[0].answerHead, []byte("x: s3cr3t\r\n")) || !slices.Equal(found[0].notes, []string{noteInterim}) || found[1].status != 200 || len(found[1].notes) > 0 || !found[0].created.Before(found[1].created) {
 		t.Errorf("%+v", found)
 	}
 	if found = recorded(t, http2Reader, asked, early); len(found) != 1 || found[0].status != 103 || !slices.Equal(found[0].notes, []string{noteTargetLeft}) {
@@ -533,8 +539,21 @@ func TestNothingIsLeftOutBecauseItIsLong(t *testing.T) {
 	}
 	trailers := strings.Repeat("X: "+strings.Repeat("a", 1000)+"\r\n", 2*headLimit/1000) + "X: s3cr3t\r\nY: s3cr3t\r\n"
 	found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"+trailers+"\r\n")
-	if whole := string(found[0].trailer) + string(found[0].answer.data); len(found) != 1 || strings.Count(whole, "s3cr3t") != 2 || len(found[0].trailer) > headLimit+2000 {
+	if whole := string(found[0].trailer) + string(found[0].answer.data); len(found) != 1 || whole != trailers+"\r\n" || len(found[0].trailer) > headLimit {
 		t.Errorf("%d entries, %d bytes of %d, %d in the trailer", len(found), len(whole), len(trailers), len(found[0].trailer))
+	}
+}
+
+// The lines of a header are put together once, not once for each line.
+func TestAHeaderOfManyLinesIsReadAtOnce(t *testing.T) {
+	const lines = 100_000
+	head := []byte("HTTP/1.1 200 OK\r\nServer: a\n b\nTransfer-Encoding: x \n" + strings.Repeat("  a \r\n", lines) + " \nTransfer-Encoding: y\n z\n\n")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	found := values(head, "transfer-encoding")
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; !slices.Equal(found, []string{"x " + strings.Repeat(" a", lines), "y z"}) || used > 100<<20 {
+		t.Errorf("%d values, %d bytes used", len(found), used)
 	}
 }
 
@@ -553,6 +572,7 @@ func TestAnotherProtocolIsNotSplit(t *testing.T) {
 	}
 }
 
+// curl and Python show it as a part of the answer before: they do not read this length.
 func TestAnInterimAnswerWithoutARequestIsRecorded(t *testing.T) {
 	const interim = "HTTP/1.1 103 Early Hints\r\nX: s3cr3t\r\n\r\n"
 	found := recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nfirst"+interim)

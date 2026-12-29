@@ -30,12 +30,14 @@ class ProxyError(Exception):
     """The proxy refused a call or failed at it, for example over a bad filter."""
 
 
-# From the proxy, see noteCut, noteBroken and noteIncomplete in internal/proxy/session.go.
+# From the proxy, see noteCut, noteBroken, noteIncomplete and noteLateBody in
+# internal/proxy/session.go.
 _INCOMPLETE = (
     "bytes of the request body were recorded",
     "the client stopped sending within the request",
     "the request is not complete",
 )
+_ONLY_A_BODY = "the body of a request that the target had already refused"
 _HEAD_END = re.compile(rb"\n\r?\n")
 
 
@@ -117,6 +119,8 @@ class Exchange:
         """The reason why this entry cannot be sent again as a request."""
         if self.request.method == "WEBSOCKET":
             return "This is a WebSocket message. Only the request that opened it can be repeated"
+        if not self.request_raw or _ONLY_A_BODY in (self.note or ""):
+            return f"This entry has no request: {self.note or 'only an answer was recorded'}"
         if not any(said in (self.note or "") for said in _INCOMPLETE):
             return None
         if not _HEAD_END.search(self.request_raw or b""):

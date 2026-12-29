@@ -402,9 +402,10 @@ func (p *proxy) leave(to *plainTarget) bool {
 }
 
 // settle waits until the last request is that far, or the connection is no longer HTTP/1. A target
-// that says nothing for long is treated like the second. After an interim answer, only the client
-// can show whether it waits for the real one, so what it sends decides.
-func (t *plainTarget) settle(enough progress) (switched bool) {
+// that says nothing for long is treated like the second. It reports whether what the client sends
+// next may be no request: after an interim answer, only the client can show whether it waits for
+// the real one.
+func (t *plainTarget) settle(enough progress) (open bool) {
 	for {
 		seen, switched := t.s.state()
 		if switched || seen >= enough {

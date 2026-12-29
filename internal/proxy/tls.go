@@ -140,7 +140,7 @@ func (p *proxy) openSSL(address string, hello *tls.ClientHelloInfo) (halfCloser,
 	case !limit.Stop():
 		last = fmt.Sprintf("no handshake within %s", connectTime)
 	case c.process.ProcessState.ExitCode() < 0: // a signal
-		last = "stopped within the handshake"
+		return nil, "", fmt.Errorf("OpenSSL: %w", stoppedBy{release()})
 	}
 	return nil, "", fmt.Errorf("OpenSSL: %s", last)
 }

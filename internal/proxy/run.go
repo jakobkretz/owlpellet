@@ -60,14 +60,41 @@ func Run(ctx context.Context, options Options) error {
 }
 
 // UntilStopped is done when someone ends the program. Closing the terminal ends it too, unless
-// it was started to go on, as with nohup.
-func UntilStopped() (context.Context, context.CancelFunc) {
+// it was started to go on, as with nohup. From release on, a signal ends it as usual. release
+// returns the one that came before.
+func UntilStopped() (stopped context.Context, release func() os.Signal) {
 	signals := []os.Signal{syscall.SIGTERM, syscall.SIGINT}
 	if !signal.Ignored(syscall.SIGHUP) {
 		signals = append(signals, syscall.SIGHUP)
 	}
-	return signal.NotifyContext(context.Background(), signals...)
+	stopped, stop := context.WithCancel(context.Background())
+	arrived, read := make(chan os.Signal, 1), make(chan struct{})
+	var came os.Signal
+	signal.Notify(arrived, signals...)
+	go func() {
+		defer close(read)
+		select {
+		case came = <-arrived:
+			stop()
+		case <-stopped.Done():
+		}
+	}()
+	return stopped, func() os.Signal {
+		signal.Stop(arrived)
+		stop()
+		<-read
+		select {
+		case came = <-arrived:
+		default:
+		}
+		return came
+	}
 }
+
+// stoppedBy is the signal that ended a handshake.
+type stoppedBy struct{ os.Signal }
+
+func (stoppedBy) Error() string { return "stopped within the handshake" }
 
 func accept(l net.Listener, p *proxy) {
 	for {

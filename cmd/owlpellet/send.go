@@ -42,5 +42,9 @@ func send(args []string) error {
 	if err != nil {
 		return err
 	}
-	return json.NewEncoder(os.Stdout).Encode(outcome)
+	err = json.NewEncoder(os.Stdout).Encode(outcome)
+	if self, _ := os.FindProcess(os.Getpid()); outcome.Stopped != nil && self.Signal(outcome.Stopped) == nil {
+		time.Sleep(time.Second) // the signal ends the program, so that a loop of the shell ends, too
+	}
+	return err
 }

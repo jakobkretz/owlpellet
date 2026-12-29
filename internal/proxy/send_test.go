@@ -42,6 +42,7 @@ func sentTo(t *testing.T, address string, isTLS bool, request string, limit time
 		t.Fatal(err)
 	}
 	found.ElapsedMS = elapsed.Milliseconds()
+	found.Stopped = release()
 	r.out.db = db
 	var n int
 	if err := db.QueryRow("SELECT count(*) FROM exchanges WHERE source = 'replay'").Scan(&n); err != nil {
@@ -198,7 +199,7 @@ func TestASendThatIsStoppedLeavesAnEntry(t *testing.T) {
 			_, _ = io.Copy(io.Discard, c)
 		})
 		found, entries := sentTo(t, target, false, request, 5*time.Second, nil)
-		if found.Error != "stopped before the answer was complete; the request may have reached the target" || found.ElapsedMS > 3000 {
+		if found.Error != "stopped before the answer was complete; the request may have reached the target" || found.Stopped != syscall.SIGTERM || found.ElapsedMS > 3000 {
 			t.Errorf("%s: %+v", version, found)
 		}
 		if len(entries) != 1 || entries[0].path != "/slow" {
@@ -227,7 +228,10 @@ func TestASendIsNotStoppedBeforeTheEntryIsStored(t *testing.T) {
 		_ = lock.Rollback()
 	})
 	found, err := Send([]byte("GET / HTTP/1.1\r\nHost: a\r\n\r\n"), SendOptions{History: file, Target: target, Limit: 5 * time.Second})
-	if err != nil || found.ID != 1 || len(found.Response) == 0 {
+	if err != nil || found.ID != 1 || len(found.Response) == 0 || found.Stopped != syscall.SIGTERM {
+		t.Errorf("%+v %v", found, err)
+	}
+	if found, err = Send([]byte("GET /"), SendOptions{History: file, Target: unused(t), Limit: time.Second}); err != nil || found.Stopped != nil {
 		t.Errorf("%+v %v", found, err)
 	}
 }
@@ -262,11 +266,48 @@ func TestWhatWasNotSentIsOneWholeEntry(t *testing.T) {
 
 func TestATargetThatClosesAtOnceLeavesAnEntry(t *testing.T) {
 	target := raw(t, func(c *net.TCPConn) { _ = c.SetLinger(0) })
+	body := strings.Repeat("x", 100_000)
 	for i := range 60 {
-		request := []string{"GET /a HTTP/2\r\nHost: a\r\n\r\n", "GET /a HTTP/1.1\r\nHost: a\r\n\r\n", "\r\n\r\n"}[i%3]
+		request := []string{"GET /a HTTP/2\r\nHost: a\r\n\r\n", "GET /a HTTP/1.1\r\nHost: a\r\n\r\n", "\r\n\r\n", "POST /a HTTP/2\r\nHost: a\r\n\r\n" + body}[i%4]
 		found, entries := sentTo(t, target, false, request, 5*time.Second, nil)
-		if len(entries) != 1 || found.ID == 0 || found.Error == "" || i%3 < 2 && entries[0].path != "/a" {
-			t.Fatalf("%q: %+v, %d entries", request, found, len(entries))
+		if len(entries) != 1 || found.ID == 0 || found.Error == "" || i%4 != 2 && entries[0].path != "/a" {
+			t.Fatalf("%.40q: %+v, %d entries", request, found, len(entries))
+		}
+		if i%4 == 3 && (!strings.HasSuffix(string(entries[0].request), "\r\n\r\n"+body) || strings.Contains(found.Error, noteIncomplete)) {
+			t.Fatalf("%d bytes, %q", len(entries[0].request), found.Error)
+		}
+	}
+}
+
+// A target may take a body in small parts, or not at all. The entry has all of it.
+func TestABodyThatIsNotTakenIsInTheEntry(t *testing.T) {
+	body := strings.Repeat("x", 100_000)
+	for name, ends := range map[string]func(*framing2.Framer) error{
+		"answers early": func(f *framing2.Framer) error {
+			return f.WriteHeaders(framing2.HeadersFrameParam{StreamID: 1, BlockFragment: fields(":status", "413"), EndStream: true, EndHeaders: true})
+		},
+		"resets the stream": func(f *framing2.Framer) error { return f.WriteRSTStream(1, framing2.ErrCodeRefusedStream) },
+		"waits":             func(*framing2.Framer) error { return nil },
+	} {
+		target := raw(t, func(c *net.TCPConn) {
+			read(t, c, len(preface))
+			frames := framing2.NewFramer(c, c)
+			_ = frames.WriteSettings()
+			for got := 0; got < 65535; {
+				one, err := frames.ReadFrame()
+				if err != nil {
+					return
+				}
+				if data, ok := one.(*framing2.DataFrame); ok {
+					got += len(data.Data())
+				}
+			}
+			_ = ends(frames)
+			_, _ = io.Copy(io.Discard, c)
+		})
+		found, entries := sentTo(t, target, false, "POST /a HTTP/2\r\nHost: a\r\n\r\n"+body, 500*time.Millisecond, nil)
+		if len(entries) != 1 || !strings.HasSuffix(string(entries[0].request), "\r\n\r\n"+body) || !strings.Contains(entries[0].note, "only the first 65535 of the 100000 bytes of the body were sent") || strings.Contains(entries[0].note, noteIncomplete) {
+			t.Errorf("%s: %+v, %d entries, %q", name, found, len(entries), entries[0].note)
 		}
 	}
 }
