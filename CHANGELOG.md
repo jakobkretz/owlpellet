@@ -2,31 +2,70 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
-## Unreleased
+## 0.5.0 - 2026-12-29
 
-- Faster: 1.5 to 2 times as many requests per second, and searches during a scan take about half as long. A new history has larger pages; an older one keeps its format and works as it is. In exchange, more is missing after `kill -9` under full load, up to about 2,500 of the newest entries. After Ctrl-C or SIGTERM nothing is.
-- `repeat_request` changes the fields of a form body with `form`. `params` changes only the address, so a field of the body kept its old value without a word. `params` and `form` refuse values that they cannot write, such as an object, and write `True` as `true`.
-- When the history cannot be written, for example because the disk is full, the proxy refuses new connections with status 502 and the reason, and keeps what it has until there is room. Before, entries were lost with only a line in the log. A proxy that ends without room exits with status 1.
-- `owlpellet send` records a request that was stopped while it waited for the answer or stored it. With more than one answer, it returns the one to the request, not the one that was complete first. When the target cannot be reached or closes the connection at once, one entry holds the whole request and the reason. Before, an HTTP/2 request could be without an entry and an error, or its body in an entry of its own.
-- A request is not repeated when a part of it is missing in the history, because the client, the target or the proxy ended the exchange within it, or because the target could not be reached. The `note` says so. Before, what was there was sent as if it were all.
-- `response_summary` shows each value of a header that is there more than once, one per line. Before, it showed only the last `Set-Cookie`.
-- A changed cookie also replaces a second one of its name, and a changed header also the lines it goes on in. Before, the old value was sent along.
+The largest release so far. The proxy is up to 1.9 times as fast, `repeat_request` can change the fields of a form, and a hostile target can no longer hide a part of its answers from the history or answer in the name of another target.
+
+### Before you update
+
+- Update the program and the Python package together. An older history works as it is.
+- The proxy needs more memory under full load: several hundred megabytes with large answers, and more with many connections.
+- After `kill -9`, more is missing than before, up to about 2,500 of the newest entries. After Ctrl-C or SIGTERM nothing is.
+- `repeat_request` refuses a request when a part of it is missing in the history. `params` refuses a value that it cannot write, such as an object, and writes `True` as `true`.
 - The search refuses an unknown field with a `-` in its name, such as `status-code>=500`, which found nothing before. A text such as `user-id=5` now needs double quotes.
 - `scope_rules` refuses an unknown `action`. Before, `"Update"` deleted the filter.
-- WebSocket messages and requests that arrive in one packet keep their order in the history.
+- The history has new entries without a method and a request, for example for interim answers. They cannot be repeated.
+- The test in `docs/agents.md` has a form for `form`, so copy its new version.
+
+### New
+
+- `repeat_request` changes the fields of a form body with `form`, for example `{"form": {"role": "admin"}}`. `params` changes only the address, so a field of the body kept its old value without a word. Both refuse values that they cannot write.
+
+### Faster
+
+- More requests per second, above all with larger answers. A new history has larger pages, and more entries are stored at once. An older history keeps its format. Measured over TLS with 40 connections at once on an Apple M1 Pro, the median of five runs in turns:
+
+  | Answer | 0.4.1 | 0.5.0 | |
+  |---|---|---|---|
+  | 200 bytes | 39,400/s | 44,400/s | 1.1 times |
+  | 2 KB | 24,900/s | 42,100/s | 1.7 times |
+  | 16 KB | 9,900/s | 18,400/s | 1.9 times |
+  | 128 KB | 1,370/s | 2,630/s | 1.9 times |
+
+- Under this load, the slowest one percent of the answers of 128 KB took about 100 ms instead of 50 ms. With answers of 2 KB it was 4 ms instead of 10 ms.
+
+### Security
+
+- A target could leave open where its answer ends, for example with two lengths, or write headers that not all clients read. With that, it could hide a part of the answer from the history, or have all later answers of the connection recorded as a part of it. When a client used one connection to the proxy for several targets, the first one could also answer in the name of the next one, or hold up the request to it for a minute. Now nothing is left out. Such an answer ends at the latest where the client sends its next request, and the `note` says that its end is not clear. If that request is for another target, the connection to the first one is closed at once.
+- A target could fill the history with requests it made up (HTTP/2 server push), and they looked like those of the client. They are left out if the client does not accept them. Otherwise they are limited, have no agent, and a `note` says what they are.
+- A user name and password for the proxy no longer reach a target with a space before the colon of `Proxy-Authorization`, after a target refused a body (`Expect: 100-continue`), or after a request with chunks that cannot be read. In the last two cases, the next request also went to the wrong target before.
+- When a target closes the connection, a request for another target that comes at this moment is no longer sent. Before, the client got no answer and asked again, so the other target got the request twice.
+
+### What the history holds
+
+- When the history cannot be written, for example because the disk is full, the proxy refuses new connections with status 502 and the reason, and keeps what it has until there is room. Before, entries were lost with only a line in the log. A proxy that ends without room exits with status 1.
+- The interim answers to a request, such as `103 Early Hints`, get an entry of their own with a `note`, because curl can show them and Python takes one for the answer. If no real answer follows, they are recorded as the answer. Before, they were not in the history. The first plain `100 Continue` still is not.
+- When a target refuses a request with `Expect: 100-continue`, clients written in Go send the body all the same. It now has an entry of its own. Before, it was taken for the beginning of the next request, and a next request for another target waited for a minute.
 - A response that was packed more than once is unpacked. A body that cannot be unpacked completely has a `note`.
-- Security: a target could fill the history with requests it made up (HTTP/2 server push), and they looked like those of the client. They are left out if the client does not accept them. Otherwise they are limited, have no agent, and a `note` says what they are.
-- Security: a target could leave open where its answer ends, for example with two lengths, or write headers that not all clients read. With that, it could hide a part of the answer from the history, or have all later answers of the connection recorded as a part of it. When a client used one connection to the proxy for several targets, it could also answer in the name of the next target, or hold up the next request for a minute. Now nothing is left out. Such an answer ends at the latest where the client sends its next request, and the `note` says that its end is not clear. If that request is for another target, the connection to the first one is closed at once.
-- An interim answer such as `103 Early Hints` gets an entry of its own with a `note`, because curl can show it and Python takes it for the answer. If no real answer follows, it is recorded as the answer. Before, it was not in the history. The first plain `100 Continue` still is not.
-- When a target closed the connection of a client that used it for several targets, a request for the next one could still be sent. The client got no answer and asked again, so that target got the request twice.
-- An answer with `Transfer-Encoding: identity` and a length ends with this length. Before, `repeat_request` waited for more until its time was over.
-- `modified(..., placeholders=...)` keeps placeholders only in the new names and values of `params` and `form`. Before, recorded text that looked like one was filled in, too, and one in a name was not.
-- For very old TLS servers the proxy starts `openssl`. After Ctrl-C or a reset connection, a part of their answer could look like all of it. After SIGTERM, `openssl` went on without the proxy.
-- One failed TLS handshake no longer makes all later connections to a target use HTTP/1.1.
-- Security: a user name and password for the proxy could still reach a target, with a space before the colon of `Proxy-Authorization`, after a target had refused a body (`Expect: 100-continue`), or after a request with chunks that cannot be read. In the last two cases, the next request also went to the wrong target.
+- WebSocket messages and requests that arrive in one packet have their order in the history, by time. Their ids can be in another one.
+- The trailer of an answer is recorded, whatever the empty line after its head looks like. A TLS connection that could not be passed on and HTTP/2 headers that were cut have a `note`.
+- For very old TLS servers the proxy starts `openssl`. An answer of theirs that was cut by Ctrl-C or a reset connection has a `note`. Before, it could look complete. `openssl` now ends with the proxy, also after SIGTERM.
 - Closing the terminal ends the proxy like Ctrl-C, so what is open is recorded. What arrives while the proxy ends is only sent if it is recorded.
+
+### Repeating and sending requests
+
+- A request is not repeated when a part of it is missing in the history, because the client, the target or the proxy ended the exchange within it, or because the target could not be reached. The `note` says so. Before, what was there was sent as if it were all. Entries from before have such a note only when the client stopped within an HTTP/1.1 request. The other incomplete ones are still repeated as they are.
+- `owlpellet send` records a request that was stopped while it waited for the answer or stored it. With more than one answer, it returns the one to the request, not the one that was complete first. When the target cannot be reached, closes the connection at once or does not take all of the body, one entry holds the whole request and the reason. Before, an HTTP/2 request could be without an entry and an error, or a part of its body was missing or in an entry of its own.
 - `owlpellet send` says in the `note` when it left out spaces around the name of a header for HTTP/2. A line without a name is left out and named, too.
-- A slow client that stops sending gets the whole answer. The trailer of an answer is recorded, whatever the empty line after its head looks like. A TLS connection that could not be passed on and HTTP/2 headers that were cut have a `note`.
+- A changed cookie also replaces a second one of its name, and a changed header also the lines it goes on in. Before, the old value was sent along.
+- `response_summary` shows each value of a header that is there more than once, one per line. Before, it showed only the last `Set-Cookie`.
+- `modified(..., placeholders=...)` also keeps a placeholder in a new name of `params` and `form`. Encoded text in the recorded request that is the same as a new placeholder stays encoded. Before, it was filled in, too. Recorded text that is not encoded can still look like one, see `docs/agents.md`.
+
+### Connections
+
+- An answer with `Transfer-Encoding: identity` and a length ends with this length. Before, `repeat_request` waited for more until its time was over.
+- A slow client that stops sending gets the whole answer.
+- One failed TLS handshake no longer makes all later connections to a target use HTTP/1.1, unless the target refused the TLS version or the ciphers, or did not answer with TLS.
 
 ## 0.4.1 - 2026-12-27
 
