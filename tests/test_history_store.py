@@ -469,8 +469,11 @@ def test_an_entry_without_the_fields_is_judged_by_its_note(store: HistoryStore) 
 
 def test_a_late_body_is_no_request(store: HistoryStore) -> None:
     note = "the body of a request that the target had already refused"
-    late = replace(_entry(), method="", raw=b"a=1\n\n", request_complete=True)
-    for entry in (replace(late, kind="late_body"), replace(late, error=note, request_complete=None)):
+    late = replace(_entry(), method="", raw=b"a=1\n\n")
+    for entry in (
+        replace(late, kind="late_body", request_complete=True),
+        replace(late, error=note),
+    ):
         found = store.get_exchange(store.record(entry))
         assert found is not None
         assert "has no request" in (found.why_not_repeatable(new_body=True) or "")
