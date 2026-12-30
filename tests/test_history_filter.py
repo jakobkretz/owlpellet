@@ -259,13 +259,11 @@ def test_an_error_names_its_kind_and_a_filter_that_works(
 
 def test_the_description_of_the_fields_is_true() -> None:
     values = {"text": "x", "number": "1", "time": "2026-01-01"}
-    values |= {"scheme": "https", "source": "replay", "protocol": "http2"}
+    values |= {"scheme": "https", "source": "replay", "protocol": "http2", "kind": "interim"}
     fields = describe_fields()
 
     for name, field in fields.items():
-        value = {"scheme": "https", "source": "replay", "protocol": "http2"}.get(name) or values[
-            str(field["type"])
-        ]
+        value = values.get(name) or values[str(field["type"])]
         assert field["description"]
         for operator in (":", "=", "!=", "~", ">", ">=", "<", "<="):
             if operator in field["operators"]:

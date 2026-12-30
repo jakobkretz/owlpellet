@@ -19,9 +19,9 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
-from owlpellet.backend import ProxyError
+from owlpellet.backend import EntryKind, ProxyError
 from owlpellet.history_index import all_of, containing, one_of
 
 
@@ -71,9 +71,21 @@ class _Field:
     choices: tuple[tuple[str, SqlValue], ...] = ()
 
 
+def _origin(column: str) -> str:
+    return f"(SELECT {column} FROM origins WHERE exchange_id = exchanges.id)"  # noqa: S608  # nosec B608
+
+
 # What the history knows of an entry's origin, for a query on the table exchanges.
-AGENT = "(SELECT agent FROM origins WHERE exchange_id = exchanges.id)"
-REPEATS = "(SELECT repeats FROM origins WHERE exchange_id = exchanges.id)"
+AGENT = _origin("agent")
+REPEATS = _origin("repeats")
+PART_OF = _origin("part_of")
+# The proxy only stores a kind that the other columns do not tell.
+KIND = (
+    f"ifnull({_origin('kind')}, CASE WHEN protocol = 'websocket' THEN 'websocket' "
+    "WHEN method != '' THEN 'request' END)"
+)
+REQUEST_COMPLETE = _origin("request_complete")
+RESPONSE_COMPLETE = _origin("response_complete")
 
 _FIELDS = {
     "id": _Field("id", "number", "number of the entry"),
@@ -95,6 +107,19 @@ _FIELDS = {
     ),
     "repeats": _Field(
         REPEATS, "number", "id of the entry it was made from; repeats=12 finds all repeats of 12"
+    ),
+    "kind": _Field(
+        KIND,
+        "choice",
+        "what the entry is: request; websocket, a message; interim, an answer before the real one "
+        "such as 103; late_body, the body of a request that was already refused; unasked, sent by "
+        "the target without a request; other_protocol, what followed a change of protocol",
+        tuple((kind, kind) for kind in get_args(EntryKind)),
+    ),
+    "part_of": _Field(
+        PART_OF,
+        "number",
+        "id of the request that a WebSocket message, an interim answer or a late body belongs to",
     ),
     "protocol": _Field(
         "protocol",

@@ -92,7 +92,7 @@ func FuzzReadingTheCopy(f *testing.F) {
 		go func() {
 			defer close(done)
 			for e := range out.finished {
-				e.row()
+				e.record()
 			}
 		}()
 		s := out.session("", "h", 1, false)

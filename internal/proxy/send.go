@@ -41,6 +41,9 @@ type Outcome struct {
 	Note      string `json:"note,omitempty"`
 	ElapsedMS int64  `json:"elapsed_ms"`
 	Response  []byte `json:"response,omitempty"`
+	// Whether the history has all of them. Left out when nobody knows.
+	RequestComplete  *bool `json:"request_complete,omitempty"`
+	ResponseComplete *bool `json:"response_complete,omitempty"`
 	// Stopped is the signal that came before the entry was stored, if one did. It has not ended
 	// the program yet.
 	Stopped os.Signal `json:"-"`
@@ -108,26 +111,26 @@ func keep(db *sql.DB, exchanges []finished, left int, from origin) (Outcome, err
 	var found Outcome
 	var notes, interim, more []string
 	for i, e := range exchanges {
-		row := e.safeRow()
-		row[columnSource] = "replay"
+		entry := e.safeRecord()
+		entry.row[columnSource], entry.from = "replay", from
 		// One by one: an odd answer nobody asked for must not cost the first exchange.
-		ids, err := store(db, []record{{row, from}})
+		ids, err := store(db, []record{entry})
 		if err != nil {
 			return Outcome{}, fmt.Errorf("the request was sent, but could not be recorded: %w", err)
 		}
 		id := ids[0]
 		if i > 0 {
-			if slices.Contains(e.notes, noteInterim) {
+			if e.kind == kindInterim {
 				interim = append(interim, fmt.Sprint(id))
 			} else {
 				more = append(more, fmt.Sprint(id))
 			}
 			continue
 		}
-		found.ID = id
-		problem, _ := row[columnError].(string)
+		found.ID, found.RequestComplete, found.ResponseComplete = id, entry.request, entry.answer
+		problem, _ := entry.row[columnError].(string)
 		answered := false
-		if found.Response, answered = row[columnResponse].([]byte); !answered {
+		if found.Response, answered = entry.row[columnResponse].([]byte); !answered {
 			found.Error = cmp.Or(problem, "the target gave no answer")
 		} else if problem != "" {
 			notes = append(notes, problem)

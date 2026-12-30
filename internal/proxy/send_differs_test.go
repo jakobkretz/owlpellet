@@ -103,7 +103,7 @@ func TestTheRecorderKeepsWhatItCan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	good := record{row: finished{host: "a", port: 80, exchange: &exchange{method: "GET", path: "/"}}.row()}
+	good := finished{host: "a", port: 80, exchange: &exchange{method: "GET", path: "/"}}.record()
 	r.rows <- good // waits for the lock with the first try
 	time.Sleep(20 * time.Millisecond)
 	for range 5 {

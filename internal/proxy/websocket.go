@@ -20,6 +20,7 @@ const (
 // webSocket records each message as an entry of its own.
 type webSocket struct {
 	s              *session
+	opened         *parent // the request that opened it
 	path           string
 	status         int
 	client, target messages
@@ -40,8 +41,9 @@ type messages struct {
 	before []byte // the end of what was unpacked, which later messages can refer to
 }
 
+// newWebSocket has to be called before e is finished.
 func newWebSocket(s *session, e *exchange) *webSocket {
-	return &webSocket{s: s, path: e.path, status: e.status}
+	return &webSocket{s: s, opened: e.asParent(), path: e.path, status: e.status}
 }
 
 func (w *webSocket) fromClient(p []byte, now time.Time) { w.read(&w.client, true, p, now) }
@@ -132,7 +134,7 @@ func (m *messages) begin(now time.Time) {
 func (w *webSocket) emit(m *messages, isClient bool, now time.Time, note string) {
 	content := m.message
 	m.message, m.open = kept{}, false
-	e := &exchange{protocol: "websocket", method: "WEBSOCKET", path: w.path, created: m.begun, requestDone: true, answerDone: true}
+	e := &exchange{partOf: w.opened, protocol: "websocket", method: "WEBSOCKET", path: w.path, created: m.begun, requestDone: true, answerDone: true}
 	if note != "" {
 		e.notes = append(e.notes, note)
 	}
@@ -142,6 +144,7 @@ func (w *webSocket) emit(m *messages, isClient bool, now time.Time, note string)
 			e.notes = append(e.notes, "the message could not be unpacked")
 		}
 	}
+	content.lacks = note != ""
 	if isClient {
 		e.request = content
 	} else {

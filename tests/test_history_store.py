@@ -362,3 +362,115 @@ def test_a_history_from_before_agents_is_read_and_continued(tmp_path: Path) -> N
             "repeats!=1": ["1"],
         }.items():
             assert [row.request.id for row in store.list_requests(filter_=search).rows] == ids
+
+
+_BEFORE_KINDS = _SCHEMA.replace(
+    """    repeats INTEGER,
+    kind TEXT,
+    part_of INTEGER,
+    request_complete INTEGER,
+    response_complete INTEGER
+""",
+    "    repeats INTEGER\n",
+)
+
+
+def test_an_entry_says_what_it_is(store: HistoryStore) -> None:
+    store.record(_entry())
+    store.record(replace(_entry(), protocol="websocket", method="WEBSOCKET", part_of=1))
+    # Without a method, only the proxy knows.
+    store.record(replace(_entry(), method="", kind="interim", part_of=1, response_complete=True))
+    store.record(replace(_entry(), method=""))
+    store.record(replace(_entry(), kind="unasked", request_complete=False))
+    rows = store.list_requests(sort_order="asc").rows
+    assert [(row.request.kind, row.request.part_of) for row in rows] == [
+        ("request", None),
+        ("websocket", "1"),
+        ("interim", "1"),
+        (None, None),
+        ("unasked", None),
+    ]
+    found = [store.get_exchange(row.request.id) for row in rows]
+    assert [entry and (entry.request_complete, entry.response_complete) for entry in found] == [
+        (None, None),
+        (None, None),
+        (None, True),
+        (None, None),
+        (False, None),
+    ]
+    for search, ids in {
+        "kind=request": ["1"],
+        "kind=websocket": ["2"],
+        "kind:INTERIM": ["3"],
+        "kind=unasked": ["5"],
+        "kind!=request": ["5", "4", "3", "2"],
+        "kind:*": ["5", "3", "2", "1"],
+        "-kind:*": ["4"],
+        "part_of=1": ["3", "2"],
+        "part_of:* -kind=websocket": ["3"],
+    }.items():
+        assert [row.request.id for row in store.list_requests(filter_=search).rows] == ids, search
+
+
+def test_a_history_from_before_kinds_is_read_and_continued(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    with closing(sqlite3.connect(path)) as raw:
+        assert "repeats INTEGER\n)" in _BEFORE_KINDS
+        raw.executescript(_BEFORE_KINDS)
+    with HistoryStore(path) as store:
+        store.record(replace(_entry(), agent="Scanner-1"))
+        store.record(replace(_entry(), method="", kind="late_body", part_of=1))
+        rows = store.list_requests(sort_order="asc").rows
+        assert [(row.request.agent, row.request.kind, row.request.part_of) for row in rows] == [
+            ("Scanner-1", "request", None),
+            (None, "late_body", "1"),
+        ]
+    # The version before can still write and read it.
+    with closing(sqlite3.connect(path, autocommit=True)) as raw:
+        raw.executescript(_BEFORE_KINDS)
+        raw.execute("INSERT INTO origins (exchange_id, agent, repeats) VALUES (3, 'a', 1)")
+        assert raw.execute("SELECT count(*) FROM origins").fetchone() == (3,)
+
+
+def test_many_can_open_a_history_from_before_kinds_at_once(tmp_path: Path) -> None:
+    for number in range(5):
+        path = tmp_path / f"old-{number}.db"
+        with closing(sqlite3.connect(path)) as raw:
+            raw.executescript(_BEFORE_KINDS)
+
+        def write(path: Path = path) -> str:
+            with HistoryStore(path) as store:
+                return store.record(replace(_entry(), kind="request"))
+
+        with ThreadPoolExecutor(8) as pool:
+            ids = [done.result() for done in [pool.submit(write) for _ in range(8)]]
+        assert sorted(ids) == sorted(map(str, range(1, 9)))
+
+
+def test_an_entry_without_the_fields_is_judged_by_its_note(store: HistoryStore) -> None:
+    """The versions before wrote only the note."""
+    missing = "only the first 10485760 bytes of the request body were recorded"
+    for complete, note, repeatable in (
+        (None, None, True),
+        (None, missing, False),
+        (False, None, False),
+        (True, missing, True),  # the field says it, whatever the text
+    ):
+        number = store.record(
+            replace(_entry(), raw=b"GET / HTTP/1.1\r\n\r\n", error=note, request_complete=complete)
+        )
+        found = store.get_exchange(number)
+        assert found is not None
+        assert (found.why_not_repeatable(new_body=False) is None) == repeatable
+        assert found.why_not_repeatable(new_body=True) is None
+
+
+def test_a_new_body_does_not_help_a_request_without_all_headers(store: HistoryStore) -> None:
+    note = "only the beginning of the headers was recorded"
+    whole = replace(_entry(), raw=b"GET / HTTP/2.0\r\n\r\n", error=note, request_complete=True)
+    for entry, refused in ((whole, False), (replace(whole, request_complete=False), True)):
+        found = store.get_exchange(store.record(entry))
+        assert found is not None
+        for new_body in (False, True):
+            why = found.why_not_repeatable(new_body=new_body)
+            assert ("ends within its headers" in (why or "")) == refused

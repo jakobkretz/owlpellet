@@ -74,7 +74,7 @@ func TestABodyThatStaysPackedIsNamed(t *testing.T) {
 	const named = "the body of the answer could not be unpacked completely, see its Content-Encoding"
 	for method, wanted := range map[string]any{"GET": named, "HEAD": nil} {
 		found := recorded(t, nil, method+" / HTTP/1.1\r\n\r\n", answer+map[string]string{"GET": "x"}[method])
-		if note := found[0].row()[columnError]; note != wanted {
+		if note := found[0].record().row[columnError]; note != wanted {
 			t.Errorf("%s: %v", method, note)
 		}
 	}
@@ -84,7 +84,7 @@ func TestABodyThatStaysPackedIsNamed(t *testing.T) {
 		frame(frameHeaders, flagEndHeaders|flagEndStream, 1, fields(":method", "GET", ":path", "/")),
 		frame(frameHeaders, flagEndHeaders, 1, fields(":status", "200", "content-encoding", "gzip", "content-encoding", "gzip"))+
 			frame(frameData, flagEndStream, 1, packedWith(packers()["gzip"], []byte(said))))
-	row := found[0].row()
+	row := found[0].record().row
 	if response, _ := row[columnResponse].([]byte); row[columnError] != named || !strings.HasSuffix(string(response), "\r\n\r\n"+said) {
 		t.Errorf("HTTP/2: %v %q", row[columnError], response)
 	}
