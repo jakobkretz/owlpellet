@@ -2,6 +2,26 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
+## 0.6.0 - 2026-12-30
+
+Programs no longer have to read the English text of the `note`: fields say what an entry is, what it belongs to, and whether a part is missing.
+
+### Before you update
+
+- Update the program and the Python package together.
+- An interim answer, such as `103 Early Hints`, is now stored after its request, with a larger id and a later time. Before, it came first.
+- An older history gets four new columns when it is opened, which takes a moment and changes no entry. Version 0.5.1 can still read and continue it.
+- If you build an `Exchange` from what `python -m owlpellet serve` returns, pass on the two new fields, as the new version of `sandbox.py` in `docs/agents.md` does. Without them, `why_not_repeatable` still reads the `note`, as before.
+
+### New
+
+- `kind` says what an entry is: `request`, `websocket`, `interim`, `late_body`, `unasked` or `other_protocol`. It is a field of the search, too: `kind=request` finds only requests.
+- `part_of` is the id of the request that an interim answer, a late body, a WebSocket message or what followed another change of protocol belongs to. `part_of=12` finds all that belongs to entry 12.
+- `request_complete` and `response_complete` of `view_request`, `repeat_request` and `send_request` say whether the history has all of the request and of the answer. They are `None` when nobody knows, or when there is none.
+- `owlpellet send` prints `request_complete` and `response_complete`, too.
+
+Texts of the `note` are the same as in 0.5.1. Each entry takes about 14 bytes more, and the speed is the same.
+
 ## 0.5.1 - 2026-12-30
 
 Only the Python package changed. Update the program with it all the same, so that both have one version.

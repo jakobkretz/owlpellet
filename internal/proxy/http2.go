@@ -200,6 +200,11 @@ func (h *http2) frame(side *frames, isClient bool, kind, flags byte, stream uint
 	}
 	if e := h.streams[side.stream]; e != nil && side.size > headLimit {
 		e.headCut = true
+		if isClient {
+			e.request.lacks = true
+		} else {
+			e.answer.lacks = true
+		}
 	}
 	if side.endStream {
 		h.ended(side.stream, isClient, now)
@@ -215,7 +220,8 @@ func (h *http2) promise(side *frames, now time.Time) {
 	}
 	h.requestFields(side.stream, side.fields, now)
 	e := h.streams[side.stream]
-	e.pushed, e.headCut = true, side.size > headLimit
+	e.kind, e.pushed, e.headCut = kindUnasked, true, side.size > headLimit
+	e.request.lacks = e.headCut
 	e.notes = append(e.notes, "the target made up this request (server push), the client did not send it")
 	if h.promised += side.size + headLimit/maxPromises; h.promised >= headLimit {
 		e.notes = append(e.notes, "those after it on this connection were not recorded")
@@ -289,7 +295,7 @@ func (h *http2) answerFields(stream uint32, fields []hpack.HeaderField, now time
 	}
 	head := insertFields([]byte(fmt.Sprintf("HTTP/2.0 %d \r\n\r\n", status)), others)
 	if status >= 100 && status < 200 {
-		e.before(status, head, true, now)
+		e.before(status, head, true, h.s.begins(now))
 		return
 	}
 	e.status, e.answerStart, e.answerHead, e.encoding = status, now, head, strings.Join(encodings, ",")
@@ -325,6 +331,8 @@ func (h *http2) ended(stream uint32, isClient bool, now time.Time) {
 func (h *http2) finish(stream uint32, now time.Time) {
 	e := h.streams[stream]
 	delete(h.streams, stream)
+	e.request.lacks = e.request.lacks || len(e.head) >= headLimit
+	e.answer.lacks = e.answer.lacks || !e.answerDone || len(e.answerHead) >= headLimit
 	if e.headCut || len(e.head) >= headLimit || len(e.answerHead) >= headLimit {
 		e.notes = append(e.notes, "only the beginning of the headers was recorded")
 	}

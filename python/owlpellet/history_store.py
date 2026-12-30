@@ -24,6 +24,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self
 
 from owlpellet.backend import (
+    EntryKind,
     Exchange,
     HistoryPage,
     HistoryRow,
@@ -35,7 +36,11 @@ from owlpellet.backend import (
 )
 from owlpellet.history_filter import (
     AGENT,
+    KIND,
+    PART_OF,
     REPEATS,
+    REQUEST_COMPLETE,
+    RESPONSE_COMPLETE,
     Condition,
     compile_filter,
     register_functions,
@@ -90,7 +95,11 @@ CREATE INDEX IF NOT EXISTS exchanges_by_host ON exchanges (
 CREATE TABLE IF NOT EXISTS origins (
     exchange_id INTEGER PRIMARY KEY,
     agent TEXT,
-    repeats INTEGER
+    repeats INTEGER,
+    kind TEXT,
+    part_of INTEGER,
+    request_complete INTEGER,
+    response_complete INTEGER
 );
 CREATE TABLE IF NOT EXISTS scopes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -99,9 +108,19 @@ CREATE TABLE IF NOT EXISTS scopes (
     denylist TEXT NOT NULL
 );
 """
+# A history from before version 0.6.0 lacks these columns, all of them.
+_LACKS_COLUMNS = (
+    "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('origins') WHERE name = 'kind')"
+)
+_NEW_COLUMNS = (
+    "kind TEXT",
+    "part_of INTEGER",
+    "request_complete INTEGER",
+    "response_complete INTEGER",
+)
 _INFO = (
-    "id, host, port, method, path, query, is_tls, created_at, "
-    f"status, response_length, answered_at, roundtrip_ms, {AGENT}, {REPEATS}"
+    "id, host, port, method, path, query, is_tls, created_at, status, response_length, "
+    f"answered_at, roundtrip_ms, {AGENT}, {REPEATS}, {KIND}, {PART_OF}"
 )
 # A page may make a browser ask for addresses of a megabyte, a thousand to a list.
 _SHORT_INFO = _INFO.replace(
@@ -155,6 +174,10 @@ class Recording:
     protocol: Literal["http1", "http2", "websocket"] = "http1"
     agent: str | None = None
     repeats: int | None = None
+    kind: EntryKind | None = None
+    part_of: int | None = None
+    request_complete: bool | None = None
+    response_complete: bool | None = None
 
 
 def _also_without_index[**P, R](
@@ -204,6 +227,7 @@ class HistoryStore:
                 # A crash of the computer may cost the last entries, never the file.
                 self._db.execute("PRAGMA synchronous = NORMAL")
                 self._db.executescript(_SCHEMA)
+                self._upgrade()
             except sqlite3.OperationalError as exc:
                 busy = exc.sqlite_errorcode & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
                 if not busy or time.monotonic() > deadline:
@@ -211,6 +235,21 @@ class HistoryStore:
                 time.sleep(0.02)
             else:
                 return
+
+    def _upgrade(self) -> None:
+        """Give an older history the columns it lacks. The version before can go on using it."""
+        if not self._db.execute(_LACKS_COLUMNS).fetchone()[0]:
+            return
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            # Another process may have been faster.
+            if self._db.execute(_LACKS_COLUMNS).fetchone()[0]:
+                for column in _NEW_COLUMNS:
+                    self._db.execute(f"ALTER TABLE origins ADD COLUMN {column}")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
 
     def __enter__(self) -> Self:
         return self
@@ -255,11 +294,19 @@ class HistoryStore:
             )
         ) as cursor:
             number = cursor.lastrowid
-        if entry.agent or entry.repeats:
-            self._db.execute(
-                "INSERT INTO origins (exchange_id, agent, repeats) VALUES (?, ?, ?)",
-                (number, entry.agent, entry.repeats),
-            )
+        self._db.execute(  # what is left from an entry that somebody deleted is replaced
+            "INSERT OR REPLACE INTO origins (exchange_id, agent, repeats, kind, part_of, "
+            "request_complete, response_complete) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                number,
+                entry.agent,
+                entry.repeats,
+                entry.kind,
+                entry.part_of,
+                entry.request_complete,
+                entry.response_complete,
+            ),
+        )
         return str(number)
 
     @_also_without_index
@@ -385,13 +432,21 @@ class HistoryStore:
     def get_exchange(self, request_id: str) -> Exchange | None:
         number = _number(request_id)
         found = self._db.execute(
-            f"SELECT {_INFO}, request_raw, response_raw, error FROM exchanges WHERE id = ?",  # noqa: S608  # nosec B608
+            f"SELECT {_INFO}, request_raw, response_raw, error, {REQUEST_COMPLETE}, "  # noqa: S608  # nosec B608
+            f"{RESPONSE_COMPLETE} FROM exchanges WHERE id = ?",
             (number,),
         ).fetchone()
         if found is None:
             return None
-        *info, request_raw, response_raw, note = found
-        return Exchange(_request(info), request_raw, response_raw, note)
+        *info, request_raw, response_raw, note, asked, answered = found
+        return Exchange(
+            _request(info),
+            request_raw,
+            response_raw,
+            note,
+            request_complete=None if asked is None else bool(asked),
+            response_complete=None if answered is None else bool(answered),
+        )
 
     def existing_ids(self, request_ids: list[str]) -> set[str]:
         return {
@@ -532,7 +587,8 @@ def _number(text: str) -> int:
 
 
 def _request(info: list[object] | tuple[object, ...]) -> RequestInfo:
-    number, host, port, method, path, query, is_tls, created_at, *_, agent, repeats = info
+    number, host, port, method, path, query, is_tls, created_at, *_ = info
+    agent, repeats, kind, part_of = info[12:]
     return RequestInfo(
         id=str(number),
         host=str(host),
@@ -544,6 +600,8 @@ def _request(info: list[object] | tuple[object, ...]) -> RequestInfo:
         created_at=_time(created_at),
         agent=None if agent is None else str(agent),
         repeats=None if repeats is None else str(repeats),
+        kind=kind,  # type: ignore[arg-type]  # as it was recorded
+        part_of=None if part_of is None else str(part_of),
     )
 
 

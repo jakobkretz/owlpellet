@@ -150,8 +150,8 @@ func TestNoTargetAnswersForTheNext(t *testing.T) {
 			t.Errorf("%v: %s", test, got)
 		}
 		c.Close()
-		// The entry of an interim answer comes before that of its request.
-		if found := r.entries(test.entries); !strings.Contains(found[test.entries-2].note, test.note) || found[test.entries-1].path != "/2" {
+		// The entry of an interim answer comes after that of its request.
+		if found := r.entries(test.entries); !strings.Contains(found[0].note, test.note) || found[test.entries-1].path != "/2" {
 			t.Errorf("%v: %+v", test, found)
 		}
 	}

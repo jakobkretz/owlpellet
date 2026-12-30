@@ -37,11 +37,32 @@ When a target cannot be reached, the client gets status 502 and one line of text
 - Bodies up to 10 MiB each. A longer body is cut in the record, and the entry's `note` says so. Response bodies are stored without the framing of chunks and unpacked (gzip, deflate, br and zstd), and the unpacked body is cut at 10 MiB too. A body that cannot be unpacked completely is stored as far as it could be, and the `note` says so.
 - A request that the target makes up itself, with HTTP/2 server push, is recorded only if the client accepts such requests. The `note` says so, and the entry has no agent.
 - Clients do not agree on where some answers end, for example an answer with two lengths. In the history, such an answer ends at the latest where the client sends its next request, and the `note` says that its end is not clear. If that request is for another target, the connection to the first one is closed. What the target sends after such an answer has an entry of its own.
-- The interim answers to a request, such as `103 Early Hints`, get an entry of their own with a `note`, because curl can show them and Python takes one for the answer. This entry has a path, but no method and no request: these are in the entry of the real answer. If no real answer follows, the interim ones are recorded as the answer. With HTTP/1.1 that is also so when the client sends its next request before the real answer. For a client that sends requests without waiting for the answers, the entries after it can then be off by one. The first plain `100 Continue` is not recorded.
-- With `Expect: 100-continue`, a client asks before it sends the body. If the target refuses, the entry holds the request without the body, and its `note` says so. Some clients send the body all the same, such as those written in Go. Then the body has an entry of its own with a `note`, with a path and without a method.
+- The interim answers to a request, such as `103 Early Hints`, get an entry of their own with a `note`, because curl can show them and Python takes one for the answer. This entry comes after the one of the real answer. It has a path, but no method and no request: these are in the entry that `part_of` names. If no real answer follows, the interim ones are recorded as the answer. With HTTP/1.1 that is also so when the client sends its next request before the real answer. For a client that sends requests without waiting for the answers, the entries after it can then be off by one. The first plain `100 Continue` is not recorded.
+- With `Expect: 100-continue`, a client asks before it sends the body. If the target refuses, the entry holds the request without the body, and its `note` says so. Some clients send the body all the same, such as those written in Go. Then the body has an entry of its own with a `note`, with a path and without a method. Its `part_of` names the entry of the request.
 - An entry is written when its exchange ends. A request that is still waiting, or a long stream, is not in the history until it has ended.
 - When the proxy is ended with Ctrl-C or SIGTERM, or its terminal is closed, it first writes everything, also what is still open. After `kill -9`, what was open is missing, and under full load also up to about 2,500 of the newest entries. A power failure can cost the newest entries, too. The file itself stays intact.
 - If the history cannot be written, for example because the disk is full, the proxy refuses new connections with status 502 and the reason, and writes a line to the log (standard error). What is under way waits until there is room again, so nothing is lost. If the proxy is ended before that, it exits with status 1 and the last entries are missing.
+
+### What an entry is
+
+The `note` is for people, and its text can change. A program reads these fields instead:
+
+| `kind` | The entry is | `part_of` |
+| ------ | ------------ | --------- |
+| `request` | a request, with its answer if one came | none |
+| `websocket` | a WebSocket message. One from the client is in `request_raw`, one from the target in `response_raw` | the request that opened the WebSocket |
+| `interim` | an interim answer, such as `103 Early Hints` | the request it answers |
+| `late_body` | the body of a request that the target had already refused | that request |
+| `unasked` | something the target sent without a request, or a request that it made up itself | none |
+| `other_protocol` | what was sent after a change to a protocol other than WebSocket | the request that asked for it |
+
+`request_complete` and `response_complete` say whether the history has all of the request and of the answer:
+
+- `True`: nothing is missing. That is also so when clients can see different ends, as with an odd length. The `note` says so then.
+- `False`: a part is missing. The body was too long, the connection ended too early, the body could not be unpacked, as with an unknown `Content-Encoding`, or only an interim answer came.
+- `None`: there is none, or nobody knows where it ends.
+
+Entries from before version 0.6.0 have no `part_of`, and `None` for both. Their `kind` goes by the method: what followed a change of protocol and what the target made up are `request` there, too, and an entry without a method has `None`. For these, only the `note` tells.
 
 ## Several agents
 
@@ -75,7 +96,7 @@ When answers arrive faster than they can be stored, they wait in memory. The pro
 - A line that HTTP/2 cannot carry, such as a header line without a colon, is not sent over HTTP/2, and the `note` names it.
 - Headers that HTTP/2 forbids (`connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`) are sent when a request goes over HTTP/2, so a test can see what the target does with them.
 - If the target answers before it has taken the whole request or body, the `note` says how many bytes were sent.
-- A request that is not complete in the record is not sent again, unless `modifications` holds a new `body`. That is so when its body was too long, when the exchange ended before all of it was sent, for example because the client or the target closed the connection, and when a client had a body for a target that could not be reached. The `note` says so. A request that ends within its headers, a recorded WebSocket message and an entry without a request, such as an interim answer, cannot be repeated.
+- A request that is not complete in the record is not sent again, unless `modifications` holds a new `body`. That is so when its body was too long, when the exchange ended before all of it was sent, for example because the client or the target closed the connection, and when a client had a body for a target that could not be reached. Its `request_complete` is `False`, and the `note` says why. A request that ends within its headers, a recorded WebSocket message and an entry without a request, such as an interim answer, cannot be repeated.
 - A repeated request (`repeat_request` or `owlpellet send`) that gets no answer within 30 seconds ends with an error that says so. The proxy itself has no such limit. If `owlpellet send` is ended while it waits for the answer, for example with Ctrl-C, the entry says so. If it is ended while it still connects, nothing was sent, and there may be no entry. If the history cannot be written, it says so and ends with status 1.
 - For a plain HTTP request (not TLS) the proxy changes the request line from `GET http://host/path` to `GET /path` and removes any `Proxy-Connection` and `Proxy-Authorization` header, and empty lines before the request. Nothing else changes.
 - owlpellet asks for no user name or password. If the address of the proxy has them, as in `http://name:password@127.0.0.1:48080`, they are not passed to the target, and only the name is recorded, see [Several agents](#several-agents). One exception: after a request whose end is not clear, or a head that comes in pieces with long pauses, what follows is passed on and recorded as it is, and its agent can be wrong. To send `Proxy-Authorization` to a target on purpose, use `send_request`.
@@ -128,6 +149,8 @@ Put a value with spaces, parentheses or quotes into double quotes. Inside double
 | `source`   | choice | `=` `:` `!=`                   | `proxy` for recorded traffic, `replay` for requests sent again                                       |
 | `agent`    | name   | `:` `=` `!=` `~`               | name of the agent that sent it, see [Several agents](#several-agents); case does not matter          |
 | `repeats`  | number | number operators               | id of the entry it was made from                                                                     |
+| `kind`     | choice | `=` `:` `!=`                   | `request`, `websocket`, `interim`, `late_body`, `unasked` or `other_protocol`, see [What an entry is](#what-an-entry-is) |
+| `part_of`  | number | number operators               | id of the request that a WebSocket message, an interim answer or a late body belongs to              |
 | `protocol` | choice | `=` `:` `!=`                   | `http1`, `http2` or `websocket`                                                                      |
 | `time`     | date   | `=` `!=` `>` `>=` `<` `<=`     | when the request was sent: `-30m`, `-24h` or `-7d` (units s, m, h, d, w) back from now, or an ISO time such as `2026-01-31T14:00:00Z` |
 | `request`  | raw    | `:` `~`                        | the whole request, head and body                                                                     |
@@ -198,15 +221,15 @@ for row in list_requests("host=shop.test method=POST", first=20).rows:
 | Function | Returns |
 | -------- | ------- |
 | `list_requests(search, *, first, after, sort_by, sort_order, scope_id)` | A page with `rows`, `total`, `has_next` and `end_cursor` |
-| `view_request(request_id)` | An exchange with `request`, `request_raw`, `response_raw` and `note` (the raw parts are `bytes`) |
-| `repeat_request(request_id, modifications, *, agent)` | The outcome with `ok`, `request_id`, `error`, `elapsed_ms`, `response_raw` and `note` |
+| `view_request(request_id)` | An exchange with `request`, `request_raw`, `response_raw`, `note`, `request_complete` and `response_complete` (the raw parts are `bytes`) |
+| `repeat_request(request_id, modifications, *, agent)` | The outcome with `ok`, `request_id`, `error`, `elapsed_ms`, `response_raw`, `note`, `request_complete` and `response_complete` |
 | `send_request(raw, *, host, port, is_tls, agent, repeats)` | The outcome of sending exactly these bytes |
 | `response_summary(raw)` | Status, headers, length and the first 8192 characters of the body. A header that is there more than once, such as `Set-Cookie`, has each value on a line of its own |
 | `list_sitemap(parent_id, *, scope_id, depth, page)` | A dictionary with hosts, or with what lies below `parent_id` |
 | `view_sitemap_entry(entry_id)` | A dictionary with the newest requests and the names of the parameters |
 | `scope_rules(action, *, allowlist, denylist, scope_id, scope_name)` | A named filter, all of them, or `None` for a delete |
 
-A call that is refused raises `ProxyError` with the reason.
+A call that is refused raises `ProxyError` with the reason. [What an entry is](#what-an-entry-is) explains `request_complete` and `response_complete`. After `send_request`, a request that is short on purpose counts as complete when all of it was sent.
 
 `python -m owlpellet help` prints all functions, modifications and search fields of the installed version. The module `owlpellet.describe` has the same texts for the tools of an AI agent; [Building owlpellet into an AI agent](agents.md) shows how to use them.
 

@@ -322,6 +322,8 @@ def test_a_request_recorded_in_part_is_not_repeated(proxy: Running, shop: int) -
     """The proxy and the Python side have to agree on how that is noted."""
     _browse(proxy, shop, "/upload", body="x" * (10 * 1024 * 1024 + 1))
     _recorded(1)
+    seen = owlpellet.view_request(1)  # the shop says all of the body again
+    assert (seen.request_complete, seen.response_complete) == (False, False)
     with pytest.raises(owlpellet.ProxyError, match="not complete"):
         owlpellet.repeat_request(1)
     assert owlpellet.repeat_request(1, {"body": "short"}).ok
@@ -351,26 +353,76 @@ def test_a_body_that_came_after_its_refusal_is_no_request(proxy: Running, shop: 
         client.sendall(body)
     _recorded(2)
     late, refused = (row.request.id for row in owlpellet.list_requests().rows)
-    assert owlpellet.view_request(late).request_raw == body
+    seen = owlpellet.view_request(late)
+    assert seen.request_raw == body
+    assert (seen.request.kind, seen.request.part_of) == ("late_body", refused)
+    assert (seen.request_complete, seen.response_complete) == (True, None)
     for changes in ({}, {"body": "new"}):
         with pytest.raises(owlpellet.ProxyError, match="has no request: the body of a request"):
             owlpellet.repeat_request(late, changes)
+    seen = owlpellet.view_request(refused)
+    assert (seen.request.kind, seen.request.part_of) == ("request", None)
+    assert (seen.request_complete, seen.response_complete) == (False, True)
     with pytest.raises(owlpellet.ProxyError, match="not complete"):
         owlpellet.repeat_request(refused)
 
 
 def test_an_interim_answer_is_not_in_the_way(proxy: Running, shop: int) -> None:
+    """Whoever looks for the first entry of an address finds the request."""
     _browse(proxy, shop, "/early")
     _recorded(2)
-    newest, interim = (row.request.id for row in owlpellet.list_requests().rows)
-    assert [row.request.id for row in owlpellet.list_requests("method=GET").rows] == [newest]
-    replay = owlpellet.repeat_request(newest)
+    rows = owlpellet.list_requests("path=/early", sort_order="asc").rows
+    first, interim = (row.request for row in rows)
+    assert (first.id, first.kind, first.part_of) == ("1", "request", None)
+    assert (interim.id, interim.kind, interim.part_of) == ("2", "interim", "1")
+    assert first.created_at < interim.created_at
+    for search in ("method=GET", "kind=request"):
+        assert [row.request.id for row in owlpellet.list_requests(search).rows] == ["1"]
+    for search in ("kind=interim", "part_of=1"):
+        assert [row.request.id for row in owlpellet.list_requests(search).rows] == ["2"]
+    replay = owlpellet.repeat_request(first.id)
     assert _body(replay)["path"] == "/early"
+    assert (replay.request_id, replay.request_complete, replay.response_complete) == (
+        *("3", True),
+        True,
+    )
     assert replay.note == "the target sent an interim answer first, see the history entry 4"
-    seen = owlpellet.view_request(interim)
+    seen = owlpellet.view_request(interim.id)
     assert (seen.response_raw or b"").startswith(b"HTTP/1.1 103 ")
+    assert (seen.request_complete, seen.response_complete) == (None, True)
     with pytest.raises(owlpellet.ProxyError, match="has no request: an interim answer, the real"):
-        owlpellet.repeat_request(interim)
+        owlpellet.repeat_request(interim.id)
+
+
+def test_an_answer_says_whether_it_is_complete(proxy: Running) -> None:
+    """An odd answer has a note too, so the note alone does not tell."""
+    answers = {
+        "/whole": (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", True),
+        "/odd": (b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello", True),
+        "/half": (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello", False),
+        "/silent": (b"", None),
+    }
+    with socket.create_server(("127.0.0.1", 0)) as target:
+
+        def answer() -> None:
+            for _ in range(2 * len(answers)):
+                with target.accept()[0] as client:
+                    path = client.recv(9999).split()[1].decode()
+                    client.sendall(answers[path][0])
+
+        threading.Thread(target=answer, daemon=True).start()
+        for number, (path, (_, complete)) in enumerate(answers.items(), 1):
+            _through(
+                proxy,
+                f"GET http://127.0.0.1:{target.getsockname()[1]}{path} HTTP/1.1\r\n"
+                "Host: x\r\nConnection: close\r\n\r\n".encode(),
+            )
+            _recorded(2 * number - 1)
+            seen = owlpellet.view_request(2 * number - 1)
+            assert (seen.request_complete, seen.response_complete) == (True, complete), path
+            assert (seen.note is None) == (path == "/whole")
+            replay = owlpellet.repeat_request(2 * number - 1)
+            assert (replay.request_complete, replay.response_complete) == (True, complete), path
 
 
 def test_a_restarted_proxy_continues_the_history(

@@ -62,7 +62,11 @@ CREATE INDEX IF NOT EXISTS exchanges_by_host ON exchanges (
 CREATE TABLE IF NOT EXISTS origins (
     exchange_id INTEGER PRIMARY KEY,
     agent TEXT,
-    repeats INTEGER
+    repeats INTEGER,
+    kind TEXT,
+    part_of INTEGER,
+    request_complete INTEGER,
+    response_complete INTEGER
 );
 CREATE TABLE IF NOT EXISTS scopes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,7 +87,20 @@ const (
 	columnResponse = 16
 )
 
-const insertOrigin = "INSERT INTO origins (exchange_id, agent, repeats) VALUES (?, nullif(?, ''), nullif(?, 0))"
+// One that is left from an entry that somebody deleted must not cost a new one with its number.
+const insertOrigin = `INSERT OR REPLACE INTO origins (exchange_id, agent, repeats, kind, part_of, request_complete,
+response_complete) VALUES (?, nullif(?, ''), nullif(?, 0), nullif(?, ''), nullif(?, 0), ?, ?)`
+
+// A history from before version 0.6.0 lacks these columns, all of them.
+const (
+	lacksColumns = "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('origins') WHERE name = 'kind')"
+	addColumns   = `
+ALTER TABLE origins ADD COLUMN kind TEXT;
+ALTER TABLE origins ADD COLUMN part_of INTEGER;
+ALTER TABLE origins ADD COLUMN request_complete INTEGER;
+ALTER TABLE origins ADD COLUMN response_complete INTEGER;
+`
+)
 
 // origin says where a request came from, as far as that is known.
 type origin struct {
@@ -101,8 +118,11 @@ type finished struct {
 
 // record is an entry as the tables hold it.
 type record struct {
-	row  []any
-	from origin
+	row             []any
+	from            origin
+	kind            string
+	self, partOf    *parent
+	request, answer *bool // whether they are complete
 }
 
 // recorder writes finished exchanges to the history. Full queues make the traffic wait:
@@ -174,11 +194,35 @@ func openHistory(path string) (*sql.DB, error) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	if err == nil {
+		err = upgrade(db)
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
+}
+
+// upgrade gives an older history the columns that it lacks. The version before can go on using it.
+func upgrade(db *sql.DB) error {
+	var lacks bool
+	if err := db.QueryRow(lacksColumns).Scan(&lacks); err != nil || !lacks {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // does nothing after the commit
+	// Another process may have been faster.
+	if err = tx.QueryRow(lacksColumns).Scan(&lacks); err != nil || !lacks {
+		return err
+	}
+	if _, err = tx.Exec(addColumns); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // startAt makes the next entry get at least this id. It never goes back, so a proxy that is
@@ -215,9 +259,15 @@ func openRecorder(path string) (*recorder, error) {
 	for range runtime.NumCPU() {
 		readers.Go(func() {
 			for e := range r.finished {
-				size, row := e.size(), e.safeRow()
-				r.unpacked.take(weight(row))
-				r.rows <- record{row, e.from}
+				size, next := e.size(), e.safeRecord()
+				if next.partOf != nil {
+					<-next.partOf.queued // before it takes room, which the other may be waiting for
+				}
+				r.unpacked.take(weight(next.row))
+				r.rows <- next
+				if next.self != nil {
+					close(next.self.queued)
+				}
 				r.packed.give(size)
 			}
 		})
@@ -373,6 +423,11 @@ func storeOnce(db *sql.DB, batch []record) ([]int64, error) {
 		return nil, err
 	}
 	defer stmt.Close()
+	origins, err := tx.Prepare(insertOrigin)
+	if err != nil {
+		return nil, err
+	}
+	defer origins.Close()
 	ids := make([]int64, len(batch))
 	for i, e := range batch {
 		done, err := stmt.Exec(e.row...)
@@ -382,45 +437,52 @@ func storeOnce(db *sql.DB, batch []record) ([]int64, error) {
 		if ids[i], err = done.LastInsertId(); err != nil {
 			return nil, err
 		}
-		if e.from != (origin{}) {
-			if _, err = tx.Exec(insertOrigin, ids[i], e.from.agent, e.from.repeats); err != nil {
-				return nil, err
-			}
+		var partOf int64
+		if e.partOf != nil {
+			partOf = e.partOf.id
+		}
+		if _, err = origins.Exec(ids[i], e.from.agent, e.from.repeats, e.kind, partOf, e.request, e.answer); err != nil {
+			return nil, err
+		}
+		if e.self != nil {
+			e.self.id = ids[i]
 		}
 	}
 	return ids, tx.Commit()
 }
 
-// safeRow gives up the answer when it cannot be read, not the entry and not the proxy.
-func (e finished) safeRow() (row []any) {
+// safeRecord gives up the answer when it cannot be read, not the entry and not the proxy.
+func (e finished) safeRecord() (found record) {
 	defer func() {
 		if problem := recover(); problem != nil {
 			log.Printf("Could not read an answer of %s: %v", e.host, problem)
-			e.answer, e.trailer = kept{}, nil
+			e.answer, e.trailer = kept{lacks: true}, nil
 			e.notes = append(e.notes, "the body of the answer could not be read")
-			row = e.row()
+			found = e.record()
 		}
 	}()
-	return e.row()
+	return e.record()
 }
 
-// row is the exchange as the history holds it. The request is what was sent; the answer
+// record is the exchange as the history holds it. The request is what was sent; the answer
 // is without the framing of chunks and without compression, so that it can be searched.
-func (e finished) row() []any {
-	notes := e.notes
+func (e finished) record() record {
+	notes, came := e.notes, e.answer
 	if e.request.cut {
 		notes = append(notes, noteCut)
 	}
 	path, query, _ := strings.Cut(e.path, "?")
 	path = text(path)
 	var status, answered, roundtrip, length, answer any
-	if !e.answerStart.IsZero() {
+	answers := !e.answerStart.IsZero()
+	if answers {
 		body, whole, open := unpacked(e.answer.data, e.encoding)
 		if !open {
 			// Not with its value: a note must not say what a target wants it to say.
 			notes = append(notes, "the body of the answer could not be unpacked completely, see its Content-Encoding")
+			came.lacks = true // for whoever looks for something in it
 		}
-		if e.answer.cut || !whole {
+		if came.cut = came.cut || !whole; came.cut {
 			notes = append(notes, "only the beginning of the response body was recorded")
 		}
 		head := e.answerHead
@@ -439,10 +501,15 @@ func (e finished) row() []any {
 		problem = text(strings.Join(notes, "; "))
 	}
 	request := append(append(make([]byte, 0, len(e.head)+len(e.request.data)), e.head...), e.request.data...)
-	return []any{
-		seconds(e.created), "proxy", e.protocol, text(strings.Trim(e.host, "[]")), e.port, e.isTLS,
-		text(e.method), path, text(query), extension(path), problem,
-		status, answered, roundtrip, length, request, answer,
+	return record{
+		row: []any{
+			seconds(e.created), "proxy", e.protocol, text(strings.Trim(e.host, "[]")), e.port, e.isTLS,
+			text(e.method), path, text(query), extension(path), problem,
+			status, answered, roundtrip, length, request, answer,
+		},
+		from: e.from, kind: e.kind, self: e.self, partOf: e.partOf,
+		// An entry with nothing but an answer has no request that could be complete.
+		request: e.request.complete(!answers || len(request) > 0), answer: came.complete(answers),
 	}
 }
 

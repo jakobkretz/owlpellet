@@ -105,10 +105,10 @@ def list_requests(
     """Recorded requests that match ``search``, for example ``host=shop.test status>=400``.
 
     Each of ``.rows`` has ``.request`` (id, host, port, method, path, query, is_tls,
-    created_at, agent, repeats) and ``.response`` (status_code, length, roundtrip_ms) or
-    None. ``.total`` counts all matches, or is None when that takes too long. While
-    ``.has_next`` is true, ``.end_cursor`` is the ``after`` of the next page. ``first`` is at
-    most 1000.
+    created_at, agent, repeats, kind, part_of) and ``.response`` (status_code, length,
+    roundtrip_ms) or None. ``.total`` counts all matches, or is None when that takes too long.
+    While ``.has_next`` is true, ``.end_cursor`` is the ``after`` of the next page. ``first``
+    is at most 1000. Not every entry is a request: ``kind=request`` finds only those.
 
     ``sort_by`` is timestamp, host, method, path, status_code, response_time, response_size
     or source, ``sort_order`` is desc or asc. ``scope_id`` names a filter of ``scope_rules``.
@@ -127,7 +127,9 @@ def list_requests(
 def view_request(request_id: str | int) -> Exchange:
     """The exchange with ``.request_raw`` and ``.response_raw`` as bytes.
 
-    ``.request`` is as in ``list_requests``. ``.note`` says what went wrong or is missing.
+    ``.request`` is as in ``list_requests``. ``.note`` says what went wrong or is odd.
+    ``.request_complete`` and ``.response_complete`` are False when a part is missing in the
+    history, and None when nobody knows or there is none.
     """
     with _store() as store:
         found = store.get_exchange(str(request_id))
@@ -150,7 +152,8 @@ def repeat_request(
 
     ``.ok`` is False when no answer came, ``.error`` says why. ``.response_raw`` holds the
     answer as bytes, ``.request_id`` the id of the new exchange, ``.elapsed_ms`` the time
-    and ``.note`` what else happened on the connection.
+    and ``.note`` what else happened on the connection. ``.response_complete`` is False when
+    a part of the answer is missing, and None when nobody knows.
     """
     recorded = view_request(request_id)
     if problem := recorded.why_not_repeatable(new_body="body" in (modifications or {})):
@@ -214,6 +217,8 @@ def send_request(
         elapsed_ms=int(found["elapsed_ms"]),
         response_raw=None if response is None else base64.b64decode(response),
         note=found.get("note"),
+        request_complete=found.get("request_complete"),
+        response_complete=found.get("response_complete"),
     )
 
 

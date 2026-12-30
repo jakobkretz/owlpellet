@@ -333,7 +333,7 @@ func TestWhatIsNoSizeOfAChunkIsContent(t *testing.T) {
 	} {
 		const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"
 		found = recorded(t, nil, "GET / HTTP/1.1\r\n\r\n", head+end+"1\r\na\r\n0\r\nX-End: 1\r\n\r\n")
-		if raw := found[0].row()[columnResponse].([]byte); string(raw) != head+want {
+		if raw := found[0].record().row[columnResponse].([]byte); string(raw) != head+want {
 			t.Errorf("%q: %q", end, raw)
 		}
 	}
@@ -390,11 +390,12 @@ func TestAnInterimAnswerIsNotLost(t *testing.T) {
 		{early, true, []string{one, early + "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\t\r\n1", two, "", three, ok + "2" + ok + "3"}},
 	} {
 		found := recorded(t, nil, test.turns...)
-		if first := found[0]; test.interim != "" {
-			if string(first.answerHead)+string(first.answer.data) != test.interim || first.status != statusOf(first.answerHead) || first.path != "/1" || first.method != "" || len(first.head) > 0 || !slices.Equal(first.notes, []string{noteInterim}) || !first.created.Before(found[1].created) {
+		if test.interim != "" {
+			first := found[1]
+			if string(first.answerHead)+string(first.answer.data) != test.interim || first.status != statusOf(first.answerHead) || first.path != "/1" || first.method != "" || len(first.head) > 0 || !slices.Equal(first.notes, []string{noteInterim}) || !found[0].created.Before(first.created) {
 				t.Errorf("%d: %+v", i, first)
 			}
-			found = found[1:]
+			found = slices.Delete(found, 1, 2)
 		}
 		for n, e := range found {
 			if whole := string(e.answerHead) + string(e.answer.data); !strings.HasSuffix(whole, fmt.Sprint("\n", n+1)) || e.path != fmt.Sprintf("/%d", n+1) || slices.Contains(e.notes, noteGoesOn) != (test.goesOn && n == 0) {
@@ -407,7 +408,7 @@ func TestAnInterimAnswerIsNotLost(t *testing.T) {
 		"HTTP/1.1 199 X\r\nContent-Length: 38\r\n\r\n":                          {noteEnds, noteInterim}, "HTTP/1.1 199 X\r\nTransfer-Encoding: chunked\r\n\r\n": {noteEnds, noteInterim},
 		"HTTP/1.1 100 Go\r\nContent-Length: 0\r\n\r\n": {noteInterim}, "HTTP/1.1 100 Continue\r\nContent-Length: 38\r\n\r\n": {noteEnds, noteInterim},
 	} {
-		if found := recorded(t, nil, one, interim+ok); len(found) != 2 || !slices.Equal(found[0].notes, notes) {
+		if found := recorded(t, nil, one, interim+ok); len(found) != 2 || !slices.Equal(found[1].notes, notes) {
 			t.Errorf("%q: %+v", interim, found)
 		}
 	}
@@ -415,7 +416,7 @@ func TestAnInterimAnswerIsNotLost(t *testing.T) {
 	if found := recorded(t, nil, one, early); len(found) != 1 || found[0].status != 103 || string(found[0].answerHead) != early || !slices.Equal(found[0].notes, []string{noteTargetLeft}) {
 		t.Errorf("%+v", found)
 	}
-	if found := recorded(t, nil, one, early+ok[:20]); len(found) != 2 || string(found[0].answerHead) != early || string(found[1].answerHead) != ok[:20] || !slices.Equal(found[1].notes, []string{noteTargetLeft}) {
+	if found := recorded(t, nil, one, early+ok[:20]); len(found) != 2 || string(found[1].answerHead) != early || string(found[0].answerHead) != ok[:20] || !slices.Equal(found[0].notes, []string{noteTargetLeft}) {
 		t.Errorf("%+v", found)
 	}
 }
@@ -425,7 +426,7 @@ func TestAnInterimAnswerOverHTTP2IsNotLost(t *testing.T) {
 	early := frame(frameHeaders, flagEndHeaders, 1, fields(":status", "103", "x", "s3cr3t"))
 	answer := frame(frameHeaders, flagEndHeaders|flagEndStream, 1, fields(":status", "200"))
 	found := recorded(t, http2Reader, asked, early+answer)
-	if len(found) != 2 || found[0].status != 103 || !bytes.Contains(found[0].answerHead, []byte("x: s3cr3t\r\n")) || !slices.Equal(found[0].notes, []string{noteInterim}) || found[1].status != 200 || len(found[1].notes) > 0 || !found[0].created.Before(found[1].created) {
+	if len(found) != 2 || found[1].status != 103 || !bytes.Contains(found[1].answerHead, []byte("x: s3cr3t\r\n")) || !slices.Equal(found[1].notes, []string{noteInterim}) || found[0].status != 200 || len(found[0].notes) > 0 || !found[0].created.Before(found[1].created) {
 		t.Errorf("%+v", found)
 	}
 	if found = recorded(t, http2Reader, asked, early); len(found) != 1 || found[0].status != 103 || !slices.Equal(found[0].notes, []string{noteTargetLeft}) {
@@ -446,8 +447,8 @@ func TestAnInterimAnswerOverHTTP2IsNotLost(t *testing.T) {
 		early += frame(frameHeaders, flagEndHeaders, 1, block.Bytes())
 		block.Reset()
 	}
-	if found = recorded(t, http2Reader, asked, early+answer); len(found) != 2 || len(found[0].answer.data) > headLimit+5000 || !found[0].answer.cut {
-		t.Errorf("%d entries, %d bytes", len(found), len(found[0].answer.data))
+	if found = recorded(t, http2Reader, asked, early+answer); len(found) != 2 || len(found[1].answer.data) > headLimit+5000 || !found[1].answer.cut {
+		t.Errorf("%d entries, %d bytes", len(found), len(found[1].answer.data))
 	}
 }
 
