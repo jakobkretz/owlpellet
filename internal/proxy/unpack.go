@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -37,14 +36,15 @@ func unpackedOnce(body []byte, encoding string) (found []byte, whole, open bool)
 	}
 	var r io.Reader
 	var err error
+	packed := bytes.NewReader(body)
 	switch encoding {
 	case "gzip", "x-gzip", "deflate":
-		r, err = inflater(body, encoding == "deflate")
+		r, err = inflater(packed, body, encoding == "deflate")
 	case "br":
-		r = brotli.NewReader(bytes.NewReader(body))
+		r = brotli.NewReader(packed)
 	case "zstd":
 		var z *zstd.Decoder
-		z, err = zstd.NewReader(bytes.NewReader(body), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(8<<20))
+		z, err = zstd.NewReader(packed, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(8<<20))
 		if err == nil {
 			defer z.Close()
 			r = z
@@ -59,13 +59,13 @@ func unpackedOnce(body []byte, encoding string) (found []byte, whole, open bool)
 	if len(found) == 0 && err != nil {
 		return body, true, false
 	}
-	return found[:min(len(found), bodyLimit)], err == nil && len(found) <= bodyLimit, true
+	// deflate stops at its end without a word about what comes after it.
+	return found[:min(len(found), bodyLimit)], err == nil && len(found) <= bodyLimit && packed.Len() == 0, true
 }
 
 // inflater goes by the first bytes: servers mix the three formats up. The third has none of
 // its own, so any text would be taken for it if raw did not say that it can be there.
-func inflater(body []byte, raw bool) (io.Reader, error) {
-	r := bufio.NewReader(bytes.NewReader(body))
+func inflater(r *bytes.Reader, body []byte, raw bool) (io.Reader, error) {
 	if len(body) > 1 && body[0] == 0x1f && body[1] == 0x8b {
 		return gzip.NewReader(r)
 	}

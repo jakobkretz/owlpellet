@@ -58,8 +58,8 @@ The `note` is for people, and its text can change. A program reads these fields 
 
 `request_complete` and `response_complete` say whether the history has all of the request and of the answer:
 
-- `True`: nothing is missing. That is also so when clients can see different ends, as with an odd length. The `note` says so then.
-- `False`: a part is missing. The body was too long, the connection ended too early, the body could not be unpacked, as with an unknown `Content-Encoding`, or only an interim answer came.
+- `True`: nothing is missing. That is also so when clients can see different ends, as with an odd length, and when a body is stored packed because it could not be unpacked at all, as with an unknown `Content-Encoding`. The `note` says so then. A search does not find the text of a packed body.
+- `False`: a part is missing. The body was too long, the connection ended too early, only the beginning of the body could be unpacked, or only an interim answer came.
 - `None`: there is none, or nobody knows where it ends.
 
 Entries from before version 0.6.0 have no `part_of`, and `None` for both. Their `kind` goes by the method: what followed a change of protocol and what the target made up are `request` there, too, and an entry without a method has `None`. For these, only the `note` tells.

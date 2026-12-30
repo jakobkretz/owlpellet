@@ -399,6 +399,10 @@ def test_an_answer_says_whether_it_is_complete(proxy: Running) -> None:
     answers = {
         "/whole": (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", True),
         "/odd": (b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello", True),
+        "/packed": (
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: x\r\nContent-Length: 5\r\n\r\nhello",
+            True,
+        ),
         "/half": (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello", False),
         "/silent": (b"", None),
     }

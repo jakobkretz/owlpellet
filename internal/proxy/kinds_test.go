@@ -38,6 +38,8 @@ func TestAnEntrySaysWhatItIsAndWhetherItIsComplete(t *testing.T) {
 	encoded := func(encoding, body string) string {
 		return fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", encoding, len(body), body)
 	}
+	// The two ways to end a packed message: with an empty block that is left out, or as in RFC 7692, 7.2.3.4.
+	first, last := []byte("\xf2\x48\xcd\xc9\xc9\x07\x00"), []byte("\xf3\x48\xcd\xc9\xc9\x07\x00\x00")
 	for name, test := range map[string]struct {
 		turns, want []string
 	}{
@@ -47,13 +49,16 @@ func TestAnEntrySaysWhatItIsAndWhetherItIsComplete(t *testing.T) {
 		"no answer":                    {[]string{get, ""}, []string{"yes ?"}},
 		"half an answer":               {[]string{get, ok + "o"}, []string{"yes no"}},
 		"half a head":                  {[]string{get, ok[:9]}, []string{"yes no"}},
-		"no encoding of that name":     {[]string{get, encoded("gzip", "abc")}, []string{"yes no"}},
+		"not packed as it says":        {[]string{get, encoded("gzip", "abc")}, []string{"yes yes"}},
 		"a head without an end":        {[]string{get, "HTTP/1.1 200 OK\r\nA: " + strings.Repeat("a", headLimit)}, []string{"yes ?"}},
 		"half a chunk":                 {[]string{get, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"}, []string{"yes no"}},
 		"cut":                          {[]string{get, open + strings.Repeat("a", bodyLimit+1)}, []string{"yes no"}},
 		"unpacked":                     {[]string{get, encoded("gzip", packed)}, []string{"yes yes"}},
 		"half of it can be unpacked":   {[]string{get, encoded("gzip", packed[:len(packed)-12])}, []string{"yes no"}},
-		"stays packed":                 {[]string{get, encoded("x-other", packed)}, []string{"yes no"}},
+		"stays packed":                 {[]string{get, encoded("x-other", packed)}, []string{"yes yes"}},
+		"stays packed, and is cut":     {[]string{get, encoded("x-other", strings.Repeat("a", bodyLimit+1))}, []string{"yes no"}},
+		"half of what stays packed":    {[]string{get, encoded("x-other", packed)[:120]}, []string{"yes no"}},
+		"half of it, and a second":     {[]string{get, encoded("x-other, gzip", packed[:len(packed)-12])}, []string{"yes no"}},
 		"clients see other ends":       {[]string{get, "HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\nok"}, []string{"yes yes"}},
 		"the client goes on":           {[]string{get, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Length: 2\r\n\r\nok", get, ok + "ok"}, []string{"yes ?", "yes yes"}},
 		"it goes on, and is cut":       {[]string{get, "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nContent-Length: 2\r\n\r\n" + strings.Repeat("a", bodyLimit+1), get, ok + "ok"}, []string{"yes no", "yes yes"}},
@@ -79,12 +84,21 @@ func TestAnEntrySaysWhatItIsAndWhetherItIsComplete(t *testing.T) {
 		"WebSocket": {append(change("websocket"), string(message(0x81, true, nil)), string(message(0x81, false, []byte("hi"))), string(message(0x01, true, []byte("h"))), string(message(0x01, false, []byte("h")))),
 			[]string{"yes yes", "yes ?", "? yes", "no ?", "? no"}},
 		"WebSocket that stays packed": {append(change("websocket"), string(message(0xc1, true, []byte("\xff\xff\xff"))), string(message(0xc1, false, []byte("\xff\xff\xff")))),
-			[]string{"yes yes", "no ?", "? no"}},
+			[]string{"yes yes", "yes ?, packed", "? yes, packed"}},
+		"WebSocket that is packed":   {append(change("websocket"), string(message(0xc1, true, first)), string(message(0xc1, false, last))), []string{"yes yes", "yes ?", "? yes"}},
+		"more after its end":         {append(change("websocket"), "", string(message(0xc1, false, slices.Concat(last, last)))), []string{"yes yes", "? yes, packed"}},
+		"too much that stays packed": {append(change("websocket"), "", string(message(0xc1, false, bytes.Repeat([]byte{0xff}, packedLimit+1)))), []string{"yes yes", "? no, packed"}},
+		"half of one that stays packed": {append(change("websocket"), string(message(0x41, true, []byte("\xff\xff\xff"))), string(message(0xc1, false, []byte("\xff\xff\xff"))[:4])),
+			[]string{"yes yes", "no ?, packed", "? no, packed"}},
 		"a ping within half a message": {append(change("websocket"), "", string(message(0x01, false, []byte("h")))+string(message(0x89, false, nil))), []string{"yes yes", "? no"}},
 	} {
 		var got []string
 		for _, e := range recorded(t, nil, test.turns...) {
-			got = append(got, about(e))
+			said := about(e)
+			if e.protocol == "websocket" && slices.Contains(e.notes, "the message could not be unpacked") {
+				said += ", packed"
+			}
+			got = append(got, said)
 		}
 		if !slices.Equal(got, test.want) {
 			t.Errorf("%s: %q instead of %q", name, got, test.want)

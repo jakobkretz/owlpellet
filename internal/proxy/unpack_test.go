@@ -53,6 +53,12 @@ func TestUnpacked(t *testing.T) {
 		if got, whole, open := unpacked([]byte("plain text"), encoding); string(got) != "plain text" || !whole || open {
 			t.Errorf("%s: a false encoding gave %q %v %v", encoding, got, whole, open)
 		}
+		// The client got what comes after the end, and it is not in the history.
+		for _, more := range []string{"\n", "\x00\x00", "more", string(packed), strings.Repeat("a", 9999)} {
+			if got, whole, _ := unpacked(append(bytes.Clone(packed), more...), encoding); whole && len(got) != 36 {
+				t.Errorf("%s: %d bytes after the end are missing without a word", encoding, len(more))
+			}
+		}
 		if encoding == "gzip" || encoding == "zstd" {
 			if got, _, _ := unpacked(append(bytes.Clone(packed), packed...), encoding); len(got) != 36 {
 				t.Errorf("%s: two parts gave %q", encoding, got)
