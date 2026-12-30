@@ -346,9 +346,15 @@ def _check_form(body: str, types: list[str], *, open_to_types: bool) -> None:
     # curl calls every body a form if it is not told otherwise. A file can begin with a mark.
     text = body.removeprefix("\ufeff").lstrip()
     if text.startswith("{") or is_json(text):
-        raise ProxyError("The body is JSON, so form cannot change it. Use json instead")
+        raise ProxyError(
+            "The body is JSON, so form cannot change it. Use json instead. To send a form, give a "
+            "whole new body and set its Content-Type in headers"
+        )
     if text.startswith("<"):
-        raise ProxyError("The body is XML, so form cannot change it. Give a whole new body")
+        raise ProxyError(
+            "The body is XML, so form cannot change it. Give a whole new body. To send a form, set "
+            "its Content-Type in headers too"
+        )
     if not any(_FORM in one.lower() for one in types):
         found = printable(", ".join(types)) or "missing"
         way = ", or set the Content-Type in headers too" if open_to_types else ""

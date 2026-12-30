@@ -410,6 +410,17 @@ def test_form_does_not_spoil_what_curl_calls_a_form(kind: str, body: str) -> Non
             _sent(_FORM_HEAD + b"\r\n" + recorded.encode(), **new, form={"a": 2})
 
 
+@pytest.mark.parametrize("body", ['{"a": 1}', "[1]", "<a/>"])
+def test_the_error_says_how_to_send_a_form_instead(body: str) -> None:
+    """Does the target also take a form? Then json is the wrong way."""
+    raw = b"POST /a?id=1 HTTP/1.1\r\nContent-Type: application/json\r\n\r\n" + body.encode()
+    typed = {"Content-Type": "application/x-www-form-urlencoded"}
+    with pytest.raises(ProxyError, match=r"whole new body.* set its Content-Type in headers"):
+        _sent(raw, form={"a": 2}, headers=typed)
+    sent = _sent(raw, body="a=2", headers=typed)
+    assert sent == _FORM_HEAD + b"Content-Length: 3\r\n\r\na=2"
+
+
 @pytest.mark.parametrize("body", ["[0]=a&[1]=b", "[]=1", "[1,2", "1=2", "b=<i>", "null&true", "x"])
 def test_an_odd_form_is_still_a_form(body: str) -> None:
     sent = _sent(_FORM_HEAD + b"\r\n" + body.encode(), form={"a": 2})
