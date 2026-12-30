@@ -553,4 +553,18 @@ def test_only_new_fields_hold_placeholders() -> None:
     raw = _FORM_HEAD + b"\r\nq=%7B%7Bkey%7D%7D&id=1"
     form = {"form": {"id": "{{key}}", "{{name}} x": 2}}
     kept = modified(_INFO, raw, form, placeholders=re.compile(r"\{\{\w+\}\}"))
-    assert kept.request.body == "q=%7B%7Bkey%7D%7D&id={{key}}&{{name}}+x=2"
+    assert kept.request.body == "q=%7B%7Bkey%7D%7D&id={{key}}&%7B%7Bname%7D%7D+x=2"
+
+
+def test_a_placeholder_is_never_the_name_of_a_field() -> None:
+    """The target chooses the names, and would get the secret from whoever tests such a field."""
+    raw = b"POST /a?%7B%7Bkey%7D%7D=1 HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded"
+    raw += b"\r\n\r\n%7B%7Bkey%7D%7D=1"
+    for name in ("{{key}}", b"{{key}}"):
+        fields = {name: "'", "new {{key}}": "{{key}}"}
+        changes = {"params": fields, "form": fields}
+        kept = modified(_INFO, raw, changes, placeholders=re.compile(r"\{\{\w+\}\}"))
+        written = "%7B%7Bkey%7D%7D=%27&new+%7B%7Bkey%7D%7D={{key}}"
+        assert kept.url.partition("?")[2] == written
+        assert kept.request.path == f"/a?{written}"
+        assert kept.request.body == written

@@ -231,8 +231,8 @@ def modified(
     """The recorded request with ``modifications``; without any it is the same bytes.
 
     ``None`` as the value of a parameter, header or cookie removes it.
-    What matches ``placeholders`` in ``params`` and ``form`` is not encoded, so it can be
-    filled in later.
+    What matches ``placeholders`` in the values of ``params`` and ``form`` is not encoded, so
+    it can be filled in later. In their names it is.
     """
     unknown = [name for name in modifications if name not in MODIFICATIONS]
     if unknown:
@@ -435,7 +435,9 @@ def _fields(name: str, value: object, placeholders: re.Pattern[str] | None) -> l
     for one in values:
         if one is None or (isinstance(one, Collection) and not isinstance(one, str | bytes)):
             raise ProxyError(_FIELDS_WANTED)
-    return [f"{_quoted(name, placeholders)}={_quoted(_plain(one), placeholders)}" for one in values]
+    # The target chooses the names. With a placeholder as one, it would get the value for it.
+    written = _quoted(name, None)
+    return [f"{written}={_quoted(_plain(one), placeholders)}" for one in values]
 
 
 def _plain(value: object) -> str:
