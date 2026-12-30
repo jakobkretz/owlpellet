@@ -5,7 +5,6 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"io"
-	"strings"
 	"time"
 )
 
@@ -173,16 +172,20 @@ func (e *ending) Write(p []byte) (int, error) {
 func (m *messages) unpack(message kept) (kept, bool) {
 	if !message.cut {
 		// The sender leaves this ending out; the second part is an empty last block.
-		whole := io.MultiReader(bytes.NewReader(message.data), strings.NewReader("\x00\x00\xff\xff\x01\x00\x00\xff\xff"))
+		const left = "\x00\x00\xff\xff\x01\x00\x00\xff\xff"
+		packed := bytes.NewReader(append(message.data, left...))
 		out := &ending{last: m.before}
-		n, err := io.Copy(out, io.LimitReader(flate.NewReaderDict(whole, m.before), unpackLimit))
-		if err == nil && n < unpackLimit {
+		n, err := io.Copy(out, io.LimitReader(flate.NewReaderDict(packed, m.before), unpackLimit))
+		// A message can also have an end of its own, with a zero after it. More than that would
+		// be lost, so such a message stays packed.
+		more := message.data[max(0, len(message.data)-max(0, packed.Len()-len(left))):]
+		if err == nil && n < unpackLimit && len(bytes.Trim(more, "\x00")) == 0 {
 			m.before = bytes.Clone(out.last[max(0, len(out.last)-window):])
 			return out.kept, true
 		}
 	}
 	m.before = nil
-	var found kept
+	found := kept{cut: message.cut}
 	found.add(message.data)
 	return found, false
 }

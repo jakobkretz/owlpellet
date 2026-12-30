@@ -5,6 +5,7 @@ Notable changes to owlpellet. While the version starts with 0, any version may c
 ## 0.6.1 - 2026-12-30
 
 - `response_complete` is `True` when a body is stored packed because it could not be unpacked at all, for example with an unknown `Content-Encoding`. Every byte of it is there. In 0.6.0 it was `False`, so a program could take all answers of such a site for cut off. The same goes for a WebSocket message, and for `request_complete` when the client sent it. When only the beginning could be unpacked, it is still `False`.
+- What a server sends after the end of a body packed with `deflate` is not in the history. The `note` and `response_complete` say so now, as they did for gzip, br and zstd. A WebSocket message with more after its end is stored packed, with a `note`.
 - Entries that 0.6.0 recorded keep their old value.
 
 ## 0.6.0 - 2026-12-30

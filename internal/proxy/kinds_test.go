@@ -38,6 +38,8 @@ func TestAnEntrySaysWhatItIsAndWhetherItIsComplete(t *testing.T) {
 	encoded := func(encoding, body string) string {
 		return fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", encoding, len(body), body)
 	}
+	// The two ways to end a packed message: with an empty block that is left out, or as in RFC 7692, 7.2.3.4.
+	first, last := []byte("\xf2\x48\xcd\xc9\xc9\x07\x00"), []byte("\xf3\x48\xcd\xc9\xc9\x07\x00\x00")
 	for name, test := range map[string]struct {
 		turns, want []string
 	}{
@@ -82,14 +84,21 @@ func TestAnEntrySaysWhatItIsAndWhetherItIsComplete(t *testing.T) {
 		"WebSocket": {append(change("websocket"), string(message(0x81, true, nil)), string(message(0x81, false, []byte("hi"))), string(message(0x01, true, []byte("h"))), string(message(0x01, false, []byte("h")))),
 			[]string{"yes yes", "yes ?", "? yes", "no ?", "? no"}},
 		"WebSocket that stays packed": {append(change("websocket"), string(message(0xc1, true, []byte("\xff\xff\xff"))), string(message(0xc1, false, []byte("\xff\xff\xff")))),
-			[]string{"yes yes", "yes ?", "? yes"}},
+			[]string{"yes yes", "yes ?, packed", "? yes, packed"}},
+		"WebSocket that is packed":   {append(change("websocket"), string(message(0xc1, true, first)), string(message(0xc1, false, last))), []string{"yes yes", "yes ?", "? yes"}},
+		"more after its end":         {append(change("websocket"), "", string(message(0xc1, false, slices.Concat(last, last)))), []string{"yes yes", "? yes, packed"}},
+		"too much that stays packed": {append(change("websocket"), "", string(message(0xc1, false, bytes.Repeat([]byte{0xff}, packedLimit+1)))), []string{"yes yes", "? no, packed"}},
 		"half of one that stays packed": {append(change("websocket"), string(message(0x41, true, []byte("\xff\xff\xff"))), string(message(0xc1, false, []byte("\xff\xff\xff"))[:4])),
-			[]string{"yes yes", "no ?", "? no"}},
+			[]string{"yes yes", "no ?, packed", "? no, packed"}},
 		"a ping within half a message": {append(change("websocket"), "", string(message(0x01, false, []byte("h")))+string(message(0x89, false, nil))), []string{"yes yes", "? no"}},
 	} {
 		var got []string
 		for _, e := range recorded(t, nil, test.turns...) {
-			got = append(got, about(e))
+			said := about(e)
+			if e.protocol == "websocket" && slices.Contains(e.notes, "the message could not be unpacked") {
+				said += ", packed"
+			}
+			got = append(got, said)
 		}
 		if !slices.Equal(got, test.want) {
 			t.Errorf("%s: %q instead of %q", name, got, test.want)
