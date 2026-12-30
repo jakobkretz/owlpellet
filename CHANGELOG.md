@@ -2,6 +2,11 @@
 
 Notable changes to owlpellet. While the version starts with 0, any version may change commands, functions and the tables of the history.
 
+## 0.6.1 - 2026-12-30
+
+- `response_complete` is `True` when a body is stored packed because it could not be unpacked at all, for example with an unknown `Content-Encoding`. Every byte of it is there. In 0.6.0 it was `False`, so a program could take all answers of such a site for cut off. The same goes for a WebSocket message, and for `request_complete` when the client sent it. When only the beginning could be unpacked, it is still `False`.
+- Entries that 0.6.0 recorded keep their old value.
+
 ## 0.6.0 - 2026-12-30
 
 Programs no longer have to read the English text of the `note`: fields say what an entry is, what it belongs to, and whether a part is missing.

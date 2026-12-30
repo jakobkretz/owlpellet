@@ -146,7 +146,7 @@ def repeat(request_id, modifications, agent=None):
   - It can use one as a name, and an agent that tests this name writes it down. So never fill in one that is the name of a field, a cookie or a header. `modified` encodes the names in `params` and `form`, if the pattern has a character that is encoded, such as `{`. Look for the others yourself: in `url` and `body`, in the names of `cookies` and `headers`, and in the paths and keys of `json`.
   - It can also ask the agent for one as a value. So bind each secret to its host, and fill it in only when `draft.target` is this host.
 - Mask the answer with `response_summary(raw, mask=...)`. That masks the body only: mask the headers yourself, and also what `view_request` and the search return.
-- Do not read the text of a `note` in a program: it can change. `kind` says what an entry is, and `request_complete` and `response_complete` whether a part is missing. A finding must not rest on what is missing in an answer whose `response_complete` is not `True`. [The guide](guide.md#what-an-entry-is) explains them.
+- Do not read the text of a `note` in a program: it can change. `kind` says what an entry is, and `request_complete` and `response_complete` whether a part is missing. A finding must not rest on what is missing in an answer whose `response_complete` is not `True`, or whose body is still packed. [The guide](guide.md#what-an-entry-is) explains them.
 - When no answer came, the outcome has `ok` False and says why. `ProxyError` means that the call was refused or the sender failed.
 
 Scripts that import owlpellet, or that use `curl`, do not pass this check. Only the network can hold them: let the sandbox reach nothing but the permitted targets.

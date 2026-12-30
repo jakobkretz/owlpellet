@@ -478,9 +478,9 @@ func (e finished) record() record {
 	if answers {
 		body, whole, open := unpacked(e.answer.data, e.encoding)
 		if !open {
-			// Not with its value: a note must not say what a target wants it to say.
+			// Not with its value: a note must not say what a target wants it to say. Nothing is missing
+			// for that alone, and all answers of a site can be like this.
 			notes = append(notes, "the body of the answer could not be unpacked completely, see its Content-Encoding")
-			came.lacks = true // for whoever looks for something in it
 		}
 		if came.cut = came.cut || !whole; came.cut {
 			notes = append(notes, "only the beginning of the response body was recorded")

@@ -132,7 +132,7 @@ func (m *messages) begin(now time.Time) {
 }
 
 func (w *webSocket) emit(m *messages, isClient bool, now time.Time, note string) {
-	content, whole := m.message, m.last && m.left == 0
+	content, lacks := m.message, !m.last || m.left > 0
 	m.message, m.open = kept{}, false
 	e := &exchange{partOf: w.opened, protocol: "websocket", method: "WEBSOCKET", path: w.path, created: m.begun, requestDone: true, answerDone: true}
 	if note != "" {
@@ -141,10 +141,10 @@ func (w *webSocket) emit(m *messages, isClient bool, now time.Time, note string)
 	if m.compressed {
 		var ok bool
 		if content, ok = m.unpack(content); !ok {
-			e.notes, whole = append(e.notes, "the message could not be unpacked"), false
+			e.notes = append(e.notes, "the message could not be unpacked")
 		}
 	}
-	content.lacks = !whole
+	content.lacks = lacks
 	if isClient {
 		e.request = content
 	} else {
