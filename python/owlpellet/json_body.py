@@ -68,16 +68,18 @@ def _steps(path: str) -> list[str]:
     return path.split(".")
 
 
+def is_json(text: str) -> bool:
+    try:
+        return _skipped(text, _end(text, _skipped(text, 0))) == len(text)
+    except (ValueError, RecursionError):
+        return False
+
+
 def _start(text: str) -> int:
     """Where the value begins, after a look at whether all of the text is JSON."""
-    start = _skipped(text, 0)
-    try:
-        complete = _skipped(text, _end(text, start)) == len(text)
-    except (ValueError, RecursionError):
-        complete = False
-    if not complete:
+    if not is_json(text):
         raise ProxyError("The body of this request is not JSON. Give a whole new body instead")
-    return start
+    return _skipped(text, 0)
 
 
 def _skipped(text: str, at: int) -> int:

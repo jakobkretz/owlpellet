@@ -225,7 +225,7 @@ The environment says where things are. The proxy itself does not read these vari
 `modifications` can have `method`, `url`, `params`, `headers`, `body`, `form`, `json`, `json_remove` and `cookies`. Each one replaces only what it names.
 
 - Everything that is not named is sent unchanged, including odd headers, line endings and encodings.
-- `params` adds, changes or removes parameters in the address, and only there. A field of a form is in the body: change it with `form`, as in `{"form": {"id": 2, "user[name]": "eve"}}`. Every other byte of the body stays. `form` needs a body with the type `application/x-www-form-urlencoded` and gives an error for any other, for example `multipart/form-data`. Give a whole new `body` then.
+- `params` adds, changes or removes parameters in the address, and only there. A field of a form is in the body: change it with `form`, as in `{"form": {"id": 2, "user[name]": "eve"}}`. Every other byte of the body stays. `form` needs a body with the type `application/x-www-form-urlencoded` and gives an error for any other, for example `multipart/form-data`. JSON and XML are an error with every type, because `curl -d` calls them a form, too. Give a whole new `body` then.
 - `None` as a value in `params`, `form`, `headers` or `cookies` removes that entry. This sends a request without its login: `{"headers": {"Authorization": None}, "cookies": {"session": None}}`.
 - Another `method` leaves the body and its headers as they are. To turn a POST into a GET without a body, use `{"method": "GET", "body": ""}`.
 - A list as a value in `params` or `form` gives the name once for each entry, and `True` is written as `true`. `body` is text or `bytes`.

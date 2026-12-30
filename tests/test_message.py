@@ -379,7 +379,7 @@ def test_a_form_together_with_other_changes() -> None:
         (_RAW, "x-www-form-urlencoded, and here it is missing.*headers too"),
         (b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\n\r\n", "multipart"),
         (
-            b"POST / HTTP/1.1\r\nContent-Type: a\xff\r\n\r\n[1]",
+            b"POST / HTTP/1.1\r\nContent-Type: a\xff\r\n\r\nx",
             "here it is a\N{REPLACEMENT CHARACTER}",
         ),
     ],
@@ -387,6 +387,33 @@ def test_a_form_together_with_other_changes() -> None:
 def test_form_does_not_spoil_another_body(raw: bytes, problem: str) -> None:
     with pytest.raises(ProxyError, match=problem):
         _sent(raw, form={"id": "2"})
+
+
+@pytest.mark.parametrize(
+    ("kind", "body"),
+    [
+        ("JSON", '[{"a": 1}]'),
+        ("JSON", " [1]\n"),
+        ("JSON", '"a"'),
+        ("JSON", "42"),
+        ("JSON", '{"a": 1'),
+        ("JSON", '\ufeff{"a": 1}'),
+        ("JSON", "\ufeff[1]"),
+        ("XML", "<a>1</a>"),
+        ("XML", '\r\n<?xml version="1.0"?>'),
+        ("XML", "\ufeff<a/>"),
+    ],
+)
+def test_form_does_not_spoil_what_curl_calls_a_form(kind: str, body: str) -> None:
+    for recorded, new in ((body, {}), ("id=1", {"body": body})):
+        with pytest.raises(ProxyError, match=f"The body is {kind}, so form cannot change it"):
+            _sent(_FORM_HEAD + b"\r\n" + recorded.encode(), **new, form={"a": 2})
+
+
+@pytest.mark.parametrize("body", ["[0]=a&[1]=b", "[]=1", "[1,2", "1=2", "b=<i>", "null&true", "x"])
+def test_an_odd_form_is_still_a_form(body: str) -> None:
+    sent = _sent(_FORM_HEAD + b"\r\n" + body.encode(), form={"a": 2})
+    assert sent.endswith(b"\r\n\r\n" + body.encode() + b"&a=2")
 
 
 def test_another_type_makes_no_form_of_a_multipart_body() -> None:

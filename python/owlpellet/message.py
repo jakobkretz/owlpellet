@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote_plus, unquote_plus, urlsplit
 
 from owlpellet.backend import ProxyError, Target
-from owlpellet.json_body import with_values, without_values
+from owlpellet.json_body import is_json, with_values, without_values
 
 
 if TYPE_CHECKING:
@@ -343,8 +343,12 @@ def _check_unpacked(encodings: list[str]) -> None:
 
 def _check_form(body: str, types: list[str], *, open_to_types: bool) -> None:
     """Fields that are added to any other body would only spoil it."""
-    if body.lstrip().startswith("{"):  # curl calls JSON a form if it is not told otherwise
+    # curl calls every body a form if it is not told otherwise. A file can begin with a mark.
+    text = body.removeprefix("\ufeff").lstrip()
+    if text.startswith("{") or is_json(text):
         raise ProxyError("The body is JSON, so form cannot change it. Use json instead")
+    if text.startswith("<"):
+        raise ProxyError("The body is XML, so form cannot change it. Give a whole new body")
     if not any(_FORM in one.lower() for one in types):
         found = printable(", ".join(types)) or "missing"
         way = ", or set the Content-Type in headers too" if open_to_types else ""
