@@ -28,12 +28,12 @@ The host and the sandbox have to use the same version. Both parts come from one 
 
 ```bash
 # On the host
-pip install "owlpellet @ git+https://github.com/jakobkretz/owlpellet.git@v0.5.0"
+pip install "owlpellet @ git+https://github.com/jakobkretz/owlpellet.git@v0.5.1"
 ```
 
 ```dockerfile
 # In the image: the proxy and the Python package out of the same Go module
-ARG OWLPELLET_VERSION=v0.5.0
+ARG OWLPELLET_VERSION=v0.5.1
 RUN mkdir -p /python \
  && go install "github.com/jakobkretz/owlpellet/cmd/owlpellet@$OWLPELLET_VERSION" \
  && cp -r "$(go env GOMODCACHE)/github.com/jakobkretz/owlpellet@$OWLPELLET_VERSION/python/owlpellet" /python/
