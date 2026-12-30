@@ -231,7 +231,7 @@ The environment says where things are. The proxy itself does not read these vari
 - A list as a value in `params` or `form` gives the name once for each entry, and `True` is written as `true`. `body` is text or `bytes`.
 - `json` sets single values in a JSON body and leaves every other byte of it alone: `{"json": {"user.id": 2, "items.0.price": 1}}`. Lists count from 0, and the next free number adds an entry. An object gets what it does not have yet. Here `None` is the value `null`; to remove something, name it in `json_remove`: `["user.role"]`.
 - A path with dots in a key is written as a JSON pointer: `/user.name/id`. If a key is there twice, both are changed.
-- `json` gives an error when the body is no JSON, and `form` and `json` do when it is compressed. Give a whole new `body` then. With `body` and `form` or `json` together, the new body is changed.
+- `json` gives an error when the body is no JSON, and `form` and `json` do when it is compressed. Give a whole new `body` then, for a compressed one with `"headers": {"Content-Encoding": None}`. With `body` and `form` or `json` together, the new body is changed.
 - Changed `cookies` go into one `Cookie` header, also when the recorded request had several.
 - A new body gets a matching `Content-Length`, unless `headers` sets `Content-Length` or `Transfer-Encoding` or removes `Content-Length`, for example to test for request smuggling. An empty body gets `Content-Length: 0` with POST, PUT and PATCH, because some servers answer 411 without it, and no length with other methods.
 - A new host in `url` also sets `Host`, unless `headers` gives or removes it.

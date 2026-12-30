@@ -421,6 +421,15 @@ def test_the_error_says_how_to_send_a_form_instead(body: str) -> None:
     assert sent == _FORM_HEAD + b"Content-Length: 3\r\n\r\na=2"
 
 
+def test_the_error_of_a_packed_body_says_what_to_remove() -> None:
+    """A new body that is still called packed would not be read by the target."""
+    raw = _FORM_HEAD + b"Content-Encoding: gzip\r\n\r\n\x1f\x8b"
+    with pytest.raises(ProxyError, match="new body and remove Content-Encoding in headers"):
+        _sent(raw, form={"a": 2})
+    sent = _sent(raw, body="a=2", headers={"Content-Encoding": None})
+    assert sent == _FORM_HEAD + b"Content-Length: 3\r\n\r\na=2"
+
+
 @pytest.mark.parametrize("body", ["[0]=a&[1]=b", "[]=1", "[1,2", "1=2", "b=<i>", "null&true", "x"])
 def test_an_odd_form_is_still_a_form(body: str) -> None:
     sent = _sent(_FORM_HEAD + b"\r\n" + body.encode(), form={"a": 2})

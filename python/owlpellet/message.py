@@ -337,20 +337,20 @@ def _check_unpacked(encodings: list[str]) -> None:
     if packed := [one for one in encodings if one.lower() not in {"", "identity"}]:
         raise ProxyError(
             f"The body is compressed ({printable(', '.join(packed))}), so form cannot change it. "
-            "Give a whole new body"
+            "Give a whole new body and remove Content-Encoding in headers"
         )
 
 
 def _check_form(body: str, types: list[str], *, open_to_types: bool) -> None:
     """Fields that are added to any other body would only spoil it."""
-    # curl calls every body a form if it is not told otherwise. A file can begin with a mark.
-    text = body.removeprefix("\ufeff").lstrip()
-    if text.startswith("{") or is_json(text):
+    # curl calls every body a form if it is not told otherwise.
+    begin = body.removeprefix("\ufeff").lstrip()[:1]
+    if begin == "{" or is_json(body):
         raise ProxyError(
             "The body is JSON, so form cannot change it. Use json instead. To send a form, give a "
             "whole new body and set its Content-Type in headers"
         )
-    if text.startswith("<"):
+    if begin == "<":
         raise ProxyError(
             "The body is XML, so form cannot change it. Give a whole new body. To send a form, set "
             "its Content-Type in headers too"

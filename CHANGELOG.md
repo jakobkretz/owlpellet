@@ -8,7 +8,8 @@ Only the Python package changed. Update the program with it all the same, so tha
 
 - Security, for programs that use `modified(..., placeholders=...)`: a placeholder in the name of a field of `params` or `form` is encoded again, as in 0.4.1. Only values can hold one. The target chooses the names, so in 0.5.0 it could call a field `{{secret:admin.password}}` and get the password when an agent tested this field. `docs/agents.md` says what else such a program has to look for.
 - `form` refuses every body that can be read as JSON, and XML. Before, it refused only a body that begins with `{`. `curl -d` calls every body a form, so `[{"a": 1}]` was sent as `[{"a": 1}]&a=2`.
-- When `form` refuses JSON or XML, the error also says how to send a form instead, to test whether the target takes one.
+- When `form` refuses JSON or XML, the error also says how to send a form instead, to test whether the target takes one. For a compressed body, it says to remove `Content-Encoding` together with the new body.
+- `json` also changes a body that begins with a byte order mark, as some files do. Before, it said that this is no JSON.
 - `wait` of `python -m owlpellet serve` no longer takes a connection to itself for the proxy. On Linux, that could happen before the proxy listens.
 
 ## 0.5.0 - 2026-12-29
