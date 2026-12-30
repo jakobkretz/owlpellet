@@ -652,6 +652,15 @@ def test_a_proxy_that_is_down_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
         api._wait_for_proxy()
 
 
+def test_a_connection_that_meets_itself_is_no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux can give a connection the port of the proxy as its own, and connects it to itself."""
+    # Both ends of a pair have the same name, too, and that on every system.
+    monkeypatch.setattr(socket, "create_connection", lambda *_, **__: socket.socketpair()[0])
+    monkeypatch.setattr(api, "_START_SECONDS", 0.2)
+    with pytest.raises(owlpellet.ProxyError, match="did not start"):
+        api._wait_for_proxy()
+
+
 def test_the_index_is_kept_current_and_repaired(proxy: Running, shop: int) -> None:
     file = proxy.history.with_name("history-index.db")
 
