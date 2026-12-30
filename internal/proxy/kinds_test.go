@@ -54,6 +54,7 @@ func TestAnEntrySaysWhatItIsAndWhetherItIsComplete(t *testing.T) {
 		"stays packed":                 {[]string{get, encoded("x-other", packed)}, []string{"yes yes"}},
 		"clients see other ends":       {[]string{get, "HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\nok"}, []string{"yes yes"}},
 		"the client goes on":           {[]string{get, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Length: 2\r\n\r\nok", get, ok + "ok"}, []string{"yes ?", "yes yes"}},
+		"it goes on, and is cut":       {[]string{get, "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nContent-Length: 2\r\n\r\n" + strings.Repeat("a", bodyLimit+1), get, ok + "ok"}, []string{"yes no", "yes yes"}},
 		"half a request":               {[]string{"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nab"}, []string{"no ?"}},
 		"answered before its end":      {[]string{"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nab", ok + "ok"}, []string{"no yes"}},
 		"half a line":                  {[]string{"GE"}, []string{"request no ?"}},
@@ -98,16 +99,25 @@ func TestAnEntryOfHTTP2SaysWhetherItIsComplete(t *testing.T) {
 	for range cap(long) / 2 {
 		long = append(long, "a", strings.Repeat("b", headLimit/(4<<10)))
 	}
-	block, large := fields(append([]string{":method", "GET", ":path", "/", ":status", "200"}, long...)...), ""
-	for i := 0; i < len(block); i += 16000 {
-		kind, flags := byte(frameContinuation), byte(0)
-		if i == 0 {
-			kind, flags = frameHeaders, flagEndStream
+	// Fields that need several frames.
+	split := func(kind, flags byte, before []byte, names ...string) (all string) {
+		block := append(before, fields(names...)...)
+		for i := 0; i < len(block); i += 16000 {
+			if i > 0 {
+				kind, flags = frameContinuation, 0
+			}
+			if i+16000 >= len(block) {
+				flags |= flagEndHeaders
+			}
+			all += frame(kind, flags, 1, block[i:min(i+16000, len(block))])
 		}
-		if i+16000 >= len(block) {
-			flags |= flagEndHeaders
-		}
-		large += frame(kind, flags, 1, block[i:min(i+16000, len(block))])
+		return all
+	}
+	large := split(frameHeaders, flagEndStream, nil, append([]string{":method", "GET", ":path", "/", ":status", "200"}, long...)...)
+	pushed := split(framePush, 0, []byte{0, 0, 0, 2}, append([]string{":method", "GET", ":path", "/2"}, long...)...)
+	most := long[:len(long)/3*2]
+	twice := func(first ...string) string {
+		return split(frameHeaders, 0, nil, append(first, most...)...) + split(frameHeaders, flagEndStream, nil, most...)
 	}
 	for name, test := range map[string]struct {
 		turns, want []string
@@ -124,6 +134,9 @@ func TestAnEntryOfHTTP2SaysWhetherItIsComplete(t *testing.T) {
 		"made up by the target":      {[]string{asked, promise(2, ":method", "GET", ":path", "/2") + answer}, []string{"yes yes", "unasked yes ?"}},
 		"a head that is too long":    {[]string{large, answer}, []string{"no yes"}},
 		"an answer's is too long":    {[]string{asked, large}, []string{"yes no"}},
+		"made up, and too long":      {[]string{asked, pushed + answer}, []string{"yes yes", "unasked no ?"}},
+		"too long with its trailer":  {[]string{twice(":method", "POST", ":path", "/"), answer}, []string{"no yes"}},
+		"an answer's, with it":       {[]string{asked, twice(":status", "200")}, []string{"yes no"}},
 		"what comes cannot be read":  {[]string{asked, frame(frameHeaders, whole, 1, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})}, []string{"? ?", "yes ?"}},
 		"a request that is not read": {[]string{asking + frame(frameHeaders, whole, 1, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})}, []string{"? ?", "no ?"}},
 	} {
@@ -133,6 +146,26 @@ func TestAnEntryOfHTTP2SaysWhetherItIsComplete(t *testing.T) {
 		}
 		if !slices.Equal(got, test.want) {
 			t.Errorf("%s: %q instead of %q", name, got, test.want)
+		}
+	}
+}
+
+func TestARequestThatStopsIsOnlyIncompleteIfItWasNotMeantTo(t *testing.T) {
+	for request, want := range map[string][2]string{
+		"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nab":                {"no yes", "yes yes"},
+		"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab": {"? yes", "yes yes"},
+		"GET / HTTP/1.1\r\n\r\n":                                        {"yes yes", "yes yes"},
+	} {
+		for i, notes := range [][]string{{noteBroken}, nil} {
+			out := &recorder{finished: make(chan finished, 9), sessions: map[*session]struct{}{}}
+			s := out.session("", "h", 1, false)
+			s.see(true, []byte(request))
+			s.clientStopped(notes...)
+			s.see(false, []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+			s.end(true, noteTargetLeft)
+			if got := about(<-out.finished); got != want[i] {
+				t.Errorf("%q %q: %q instead of %q", request, notes, got, want[i])
+			}
 		}
 	}
 }
@@ -162,6 +195,10 @@ func TestWhatBelongsToAnEntryNamesIt(t *testing.T) {
 				s.see(true, message(0x81, true, []byte("hi")))
 				s.see(false, message(0x81, false, []byte("hi")))
 			}
+			other := r.session("", fmt.Sprintf("h%d", n), 80, false)
+			defer other.end(true, noteTargetLeft)
+			other.see(true, []byte("GET /other HTTP/1.1\r\nUpgrade: x\r\n\r\n"))
+			other.see(false, []byte("HTTP/1.1 101 X\r\nUpgrade: x\r\n\r\nheard"))
 		})
 	}
 	sessions.Wait()
@@ -185,14 +222,15 @@ func TestWhatBelongsToAnEntryNamesIt(t *testing.T) {
 		return n
 	}
 	for where, want := range map[string]int{
-		"1":                                13 * many,
-		"o.part_of IS NULL":                3 * many,
+		"1":                                15 * many,
+		"o.part_of IS NULL":                4 * many,
 		"o.kind = 'interim'":               3 * many,
 		"o.kind = 'late_body'":             many,
+		"o.kind = 'other_protocol'":        many,
 		"e.protocol='websocket'":           6 * many,
-		"o.part_of IS NOT NULL":            10 * many,
+		"o.part_of IS NOT NULL":            11 * many,
 		"e.method = '' AND o.kind IS NULL": 0,
-		"p.host = e.host AND p.path = e.path AND p.id < e.id AND p.created_at < e.created_at AND p.method IN ('GET', 'POST')": 10 * many,
+		"p.host = e.host AND p.path = e.path AND p.id < e.id AND p.created_at < e.created_at AND p.method IN ('GET', 'POST')": 11 * many,
 	} {
 		if got := count(where); got != want {
 			t.Errorf("%s: %d entries instead of %d", where, got, want)
