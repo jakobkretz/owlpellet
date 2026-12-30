@@ -237,8 +237,8 @@ func (p *proxy) exchange(host string, port int, isTLS bool, request []byte, limi
 	surplus, err := readAnswers(&watched{conn, s}, s)
 	elapsed = time.Since(begun)
 	if err == nil && (surplus || maySplit.Match(request)) && end.Reset(moreTime) {
-		_, _ = io.Copy(io.Discard, &watched{conn, s})
-		s.end(false, "")
+		_, err = io.Copy(io.Discard, &watched{conn, s})
+		s.end(err == nil, "") // an error is also the end of that time
 		return elapsed, release
 	}
 	over(errors.Is(err, io.EOF) && elapsed < limit, err)

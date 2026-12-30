@@ -568,7 +568,7 @@ func (h *http1) fromTarget(p []byte, now time.Time) {
 			if len(h.partHead) <= headLimit {
 				return
 			}
-			e.notes = append(e.notes, "the head of the answer did not end")
+			e.notes, e.answer.open = append(e.notes, "the head of the answer did not end"), true
 			e.status, e.answerHead, h.partHead = statusOf(h.partHead), h.partHead, nil
 			h.answerHead, h.answerBody = true, framing{kind: untilClose}
 			return

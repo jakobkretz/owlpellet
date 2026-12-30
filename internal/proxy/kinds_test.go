@@ -47,11 +47,13 @@ func TestAnEntrySaysWhatItIsAndWhetherItIsComplete(t *testing.T) {
 		"no answer":                    {[]string{get, ""}, []string{"yes ?"}},
 		"half an answer":               {[]string{get, ok + "o"}, []string{"yes no"}},
 		"half a head":                  {[]string{get, ok[:9]}, []string{"yes no"}},
+		"no encoding of that name":     {[]string{get, encoded("gzip", "abc")}, []string{"yes no"}},
+		"a head without an end":        {[]string{get, "HTTP/1.1 200 OK\r\nA: " + strings.Repeat("a", headLimit)}, []string{"yes ?"}},
 		"half a chunk":                 {[]string{get, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"}, []string{"yes no"}},
 		"cut":                          {[]string{get, open + strings.Repeat("a", bodyLimit+1)}, []string{"yes no"}},
 		"unpacked":                     {[]string{get, encoded("gzip", packed)}, []string{"yes yes"}},
 		"half of it can be unpacked":   {[]string{get, encoded("gzip", packed[:len(packed)-12])}, []string{"yes no"}},
-		"stays packed":                 {[]string{get, encoded("x-other", packed)}, []string{"yes yes"}},
+		"stays packed":                 {[]string{get, encoded("x-other", packed)}, []string{"yes no"}},
 		"clients see other ends":       {[]string{get, "HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\nok"}, []string{"yes yes"}},
 		"the client goes on":           {[]string{get, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Length: 2\r\n\r\nok", get, ok + "ok"}, []string{"yes ?", "yes yes"}},
 		"it goes on, and is cut":       {[]string{get, "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nContent-Length: 2\r\n\r\n" + strings.Repeat("a", bodyLimit+1), get, ok + "ok"}, []string{"yes no", "yes yes"}},
@@ -76,6 +78,9 @@ func TestAnEntrySaysWhatItIsAndWhetherItIsComplete(t *testing.T) {
 		"only the target speaks it":    {append(change("x"), "", "heard"), []string{"yes yes", "other_protocol ? yes"}},
 		"WebSocket": {append(change("websocket"), string(message(0x81, true, nil)), string(message(0x81, false, []byte("hi"))), string(message(0x01, true, []byte("h"))), string(message(0x01, false, []byte("h")))),
 			[]string{"yes yes", "yes ?", "? yes", "no ?", "? no"}},
+		"WebSocket that stays packed": {append(change("websocket"), string(message(0xc1, true, []byte("\xff\xff\xff"))), string(message(0xc1, false, []byte("\xff\xff\xff")))),
+			[]string{"yes yes", "no ?", "? no"}},
+		"a ping within half a message": {append(change("websocket"), "", string(message(0x01, false, []byte("h")))+string(message(0x89, false, nil))), []string{"yes yes", "? no"}},
 	} {
 		var got []string
 		for _, e := range recorded(t, nil, test.turns...) {
@@ -356,5 +361,51 @@ func TestTheOutcomeSaysWhatIsComplete(t *testing.T) {
 		if !same(found.RequestComplete, test.requested) || !same(found.ResponseComplete, test.answered) {
 			t.Errorf("%s: %+v", name, found)
 		}
+	}
+}
+
+// What comes after the answer is read for a moment, and has entries of its own.
+func TestWhatFollowsASentRequestIsOnlyCompleteIfItEnded(t *testing.T) {
+	change := func(protocol string) (string, string) {
+		return "GET / HTTP/1.1\r\nConnection: upgrade\r\nUpgrade: " + protocol + "\r\n\r\n", "HTTP/1.1 101 X\r\nUpgrade: " + protocol + "\r\n\r\n"
+	}
+	upgrade, upgraded := change("websocket")
+	other, changed := change("x")
+	const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	for name, test := range map[string]struct {
+		request, answer string
+		stays           bool
+		want            []string
+	}{
+		"a message":           {upgrade, upgraded + string(message(0x81, false, []byte("hi"))), true, []string{"yes yes", "? yes"}},
+		"a part of a message": {upgrade, upgraded + string(message(0x01, false, []byte("hi"))), true, []string{"yes yes", "? no"}},
+		"half a frame":        {upgrade, upgraded + string(message(0x81, false, []byte("hi"))[:3]), true, []string{"yes yes", "? no"}},
+		"all of it":           {other, changed + "all", false, []string{"yes yes", "other_protocol ? yes"}},
+		"more may come":       {other, changed + "all", true, []string{"yes yes", "other_protocol ? no"}},
+		"a second answer":     {"GET / HTTP/1.1\r\nConnection: close\r\n\r\n", ok + "HTTP/1.1 200 OK\r\n\r\nall", false, []string{"yes yes", "unasked ? yes"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			target := raw(t, func(c *net.TCPConn) {
+				_, _ = c.Read(make([]byte, 100))
+				_, _ = io.WriteString(c, test.answer)
+				if test.stays {
+					_, _ = c.Read(make([]byte, 1))
+				}
+			})
+			host, port, err := splitAddress(target, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exchanges, _, _, release := newProxy(nil, newCollector(), 1).send(host, port, false, []byte(test.request), 5*time.Second)
+			release()
+			var got []string
+			for _, e := range exchanges {
+				got = append(got, about(e))
+			}
+			if !slices.Equal(got, test.want) {
+				t.Errorf("%q instead of %q", got, test.want)
+			}
+		})
 	}
 }

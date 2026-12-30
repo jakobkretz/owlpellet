@@ -480,6 +480,7 @@ func (e finished) record() record {
 		if !open {
 			// Not with its value: a note must not say what a target wants it to say.
 			notes = append(notes, "the body of the answer could not be unpacked completely, see its Content-Encoding")
+			came.lacks = true // for whoever looks for something in it
 		}
 		if came.cut = came.cut || !whole; came.cut {
 			notes = append(notes, "only the beginning of the response body was recorded")
