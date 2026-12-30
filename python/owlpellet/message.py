@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote_plus, unquote_plus, urlsplit
 
 from owlpellet.backend import ProxyError, Target
-from owlpellet.json_body import with_values, without_values
+from owlpellet.json_body import is_json, with_values, without_values
 
 
 if TYPE_CHECKING:
@@ -231,8 +231,8 @@ def modified(
     """The recorded request with ``modifications``; without any it is the same bytes.
 
     ``None`` as the value of a parameter, header or cookie removes it.
-    What matches ``placeholders`` in ``params`` and ``form`` is not encoded, so it can be
-    filled in later.
+    What matches ``placeholders`` in the values of ``params`` and ``form`` is not encoded, so
+    it can be filled in later. In their names it is.
     """
     unknown = [name for name in modifications if name not in MODIFICATIONS]
     if unknown:
@@ -337,14 +337,24 @@ def _check_unpacked(encodings: list[str]) -> None:
     if packed := [one for one in encodings if one.lower() not in {"", "identity"}]:
         raise ProxyError(
             f"The body is compressed ({printable(', '.join(packed))}), so form cannot change it. "
-            "Give a whole new body"
+            "Give a whole new body and remove Content-Encoding in headers"
         )
 
 
 def _check_form(body: str, types: list[str], *, open_to_types: bool) -> None:
     """Fields that are added to any other body would only spoil it."""
-    if body.lstrip().startswith("{"):  # curl calls JSON a form if it is not told otherwise
-        raise ProxyError("The body is JSON, so form cannot change it. Use json instead")
+    # curl calls every body a form if it is not told otherwise.
+    begin = body.removeprefix("\ufeff").lstrip()[:1]
+    if begin == "{" or is_json(body):
+        raise ProxyError(
+            "The body is JSON, so form cannot change it. Use json instead. To send a form, give a "
+            "whole new body and set its Content-Type in headers"
+        )
+    if begin == "<":
+        raise ProxyError(
+            "The body is XML, so form cannot change it. Give a whole new body. To send a form, set "
+            "its Content-Type in headers too"
+        )
     if not any(_FORM in one.lower() for one in types):
         found = printable(", ".join(types)) or "missing"
         way = ", or set the Content-Type in headers too" if open_to_types else ""
@@ -435,7 +445,9 @@ def _fields(name: str, value: object, placeholders: re.Pattern[str] | None) -> l
     for one in values:
         if one is None or (isinstance(one, Collection) and not isinstance(one, str | bytes)):
             raise ProxyError(_FIELDS_WANTED)
-    return [f"{_quoted(name, placeholders)}={_quoted(_plain(one), placeholders)}" for one in values]
+    # The target chooses the names. With a placeholder as one, it would get the value for it.
+    written = _quoted(name, None)
+    return [f"{written}={_quoted(_plain(one), placeholders)}" for one in values]
 
 
 def _plain(value: object) -> str:

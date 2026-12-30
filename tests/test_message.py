@@ -379,7 +379,7 @@ def test_a_form_together_with_other_changes() -> None:
         (_RAW, "x-www-form-urlencoded, and here it is missing.*headers too"),
         (b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\n\r\n", "multipart"),
         (
-            b"POST / HTTP/1.1\r\nContent-Type: a\xff\r\n\r\n[1]",
+            b"POST / HTTP/1.1\r\nContent-Type: a\xff\r\n\r\nx",
             "here it is a\N{REPLACEMENT CHARACTER}",
         ),
     ],
@@ -387,6 +387,53 @@ def test_a_form_together_with_other_changes() -> None:
 def test_form_does_not_spoil_another_body(raw: bytes, problem: str) -> None:
     with pytest.raises(ProxyError, match=problem):
         _sent(raw, form={"id": "2"})
+
+
+@pytest.mark.parametrize(
+    ("kind", "body"),
+    [
+        ("JSON", '[{"a": 1}]'),
+        ("JSON", " [1]\n"),
+        ("JSON", '"a"'),
+        ("JSON", "42"),
+        ("JSON", '{"a": 1'),
+        ("JSON", '\ufeff{"a": 1}'),
+        ("JSON", "\ufeff[1]"),
+        ("XML", "<a>1</a>"),
+        ("XML", '\r\n<?xml version="1.0"?>'),
+        ("XML", "\ufeff<a/>"),
+    ],
+)
+def test_form_does_not_spoil_what_curl_calls_a_form(kind: str, body: str) -> None:
+    for recorded, new in ((body, {}), ("id=1", {"body": body})):
+        with pytest.raises(ProxyError, match=f"The body is {kind}, so form cannot change it"):
+            _sent(_FORM_HEAD + b"\r\n" + recorded.encode(), **new, form={"a": 2})
+
+
+@pytest.mark.parametrize("body", ['{"a": 1}', "[1]", "<a/>"])
+def test_the_error_says_how_to_send_a_form_instead(body: str) -> None:
+    """Does the target also take a form? Then json is the wrong way."""
+    raw = b"POST /a?id=1 HTTP/1.1\r\nContent-Type: application/json\r\n\r\n" + body.encode()
+    typed = {"Content-Type": "application/x-www-form-urlencoded"}
+    with pytest.raises(ProxyError, match=r"whole new body.* set its Content-Type in headers"):
+        _sent(raw, form={"a": 2}, headers=typed)
+    sent = _sent(raw, body="a=2", headers=typed)
+    assert sent == _FORM_HEAD + b"Content-Length: 3\r\n\r\na=2"
+
+
+def test_the_error_of_a_packed_body_says_what_to_remove() -> None:
+    """A new body that is still called packed would not be read by the target."""
+    raw = _FORM_HEAD + b"Content-Encoding: gzip\r\n\r\n\x1f\x8b"
+    with pytest.raises(ProxyError, match="new body and remove Content-Encoding in headers"):
+        _sent(raw, form={"a": 2})
+    sent = _sent(raw, body="a=2", headers={"Content-Encoding": None})
+    assert sent == _FORM_HEAD + b"Content-Length: 3\r\n\r\na=2"
+
+
+@pytest.mark.parametrize("body", ["[0]=a&[1]=b", "[]=1", "[1,2", "1=2", "b=<i>", "null&true", "x"])
+def test_an_odd_form_is_still_a_form(body: str) -> None:
+    sent = _sent(_FORM_HEAD + b"\r\n" + body.encode(), form={"a": 2})
+    assert sent.endswith(b"\r\n\r\n" + body.encode() + b"&a=2")
 
 
 def test_another_type_makes_no_form_of_a_multipart_body() -> None:
@@ -553,4 +600,18 @@ def test_only_new_fields_hold_placeholders() -> None:
     raw = _FORM_HEAD + b"\r\nq=%7B%7Bkey%7D%7D&id=1"
     form = {"form": {"id": "{{key}}", "{{name}} x": 2}}
     kept = modified(_INFO, raw, form, placeholders=re.compile(r"\{\{\w+\}\}"))
-    assert kept.request.body == "q=%7B%7Bkey%7D%7D&id={{key}}&{{name}}+x=2"
+    assert kept.request.body == "q=%7B%7Bkey%7D%7D&id={{key}}&%7B%7Bname%7D%7D+x=2"
+
+
+def test_a_placeholder_is_never_the_name_of_a_field() -> None:
+    """The target chooses the names, and would get the secret from whoever tests such a field."""
+    raw = b"POST /a?%7B%7Bkey%7D%7D=1 HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded"
+    raw += b"\r\n\r\n%7B%7Bkey%7D%7D=1"
+    for name in ("{{key}}", b"{{key}}"):
+        fields = {name: "'", "new {{key}}": "{{key}}"}
+        changes = {"params": fields, "form": fields}
+        kept = modified(_INFO, raw, changes, placeholders=re.compile(r"\{\{\w+\}\}"))
+        written = "%7B%7Bkey%7D%7D=%27&new+%7B%7Bkey%7D%7D={{key}}"
+        assert kept.url.partition("?")[2] == written
+        assert kept.request.path == f"/a?{written}"
+        assert kept.request.body == written

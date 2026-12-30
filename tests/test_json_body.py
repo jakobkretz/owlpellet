@@ -60,6 +60,14 @@ def test_removed_with_its_comma(text: str, path: str, left: str) -> None:
     assert without_values(text, [path]) == left
 
 
+@pytest.mark.parametrize("before", ["\ufeff", " \r\n", "\ufeff "])
+def test_what_is_before_the_value_stays(before: str) -> None:
+    """A file can begin with a mark, and curl sends it along."""
+    text = before + '{"a": 1, "b": 2}\n'
+    assert with_values(text, {"a": 3}) == before + '{"a": 3, "b": 2}\n'
+    assert without_values(text, ["a"]) == before + '{"b": 2}\n'
+
+
 def test_odd_keys() -> None:
     assert with_values('{"a.b":{"c/d":1}}', {"/a.b/c~1d": 2}) == '{"a.b":{"c/d":2}}'
     assert with_values('{"\\u0069d":1}', {"id": 2}) == '{"\\u0069d":2}'

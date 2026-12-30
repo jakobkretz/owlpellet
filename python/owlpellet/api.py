@@ -18,6 +18,7 @@ Only the standard library is used.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import json
 import os
@@ -278,14 +279,12 @@ def _wait_for_proxy() -> None:
     address = _address()
     deadline = time.monotonic() + _START_SECONDS
     while True:
-        try:
-            socket.create_connection(address, timeout=1).close()
-        except OSError as exc:
-            if time.monotonic() > deadline:
-                raise ProxyError("The proxy did not start") from exc
-            time.sleep(0.1)
-        else:
-            return
+        with contextlib.suppress(OSError), socket.create_connection(address, timeout=1) as probe:
+            if probe.getsockname() != probe.getpeername():  # else it met itself, on Linux
+                return
+        if time.monotonic() > deadline:
+            raise ProxyError("The proxy did not start")
+        time.sleep(0.1)
 
 
 def _call(store: HistoryStore, method: str, arguments: dict[str, Any]) -> Any:
